@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, expect } from '@playwright/test';
@@ -68,12 +69,29 @@ try {
   await expect(page.getByRole('dialog')).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   expect(errors).toEqual([]);
-  console.log('Browser flow passed, including reload and mobile navigation');
+  const idle = createConnection(4243, '127.0.0.1');
+  await once(idle, 'connect');
+  const exited = once(client, 'exit');
+  client.kill();
+  let expired = false;
+  const deadline = setTimeout(() => {
+    expired = true;
+    client.kill('SIGKILL');
+    idle.destroy();
+  }, 5000);
+  try {
+    expect(await exited).toEqual([0, null]);
+    expect(expired).toBe(false);
+  } finally {
+    clearTimeout(deadline);
+    idle.destroy();
+  }
+  console.log('Browser flow passed, including mobile navigation and shutdown with an idle connection');
 } finally {
-  if (client.exitCode === null) {
+  await browser.close();
+  if (client.exitCode === null && client.signalCode === null) {
     client.kill();
     await once(client, 'exit');
   }
-  await browser.close();
   rmSync(home, { recursive: true, force: true });
 }

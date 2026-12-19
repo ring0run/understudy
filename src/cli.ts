@@ -56,6 +56,8 @@ program
     );
     const stop = () => {
       app.close();
+      // Speculative connections have no HTTP request for closeIdleConnections to recognize.
+      app.closeAllConnections();
       void lab.settle();
     };
     process.once('SIGTERM', stop);
