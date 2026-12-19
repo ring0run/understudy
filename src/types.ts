@@ -4,6 +4,18 @@ export interface Source {
   files: Files;
   digest: string;
 }
+export interface Inventory {
+  changes: { path: string; before: string | null; after: string | null }[];
+  count: number;
+  incomplete: boolean;
+  sampled: number;
+}
+export interface ShellResult {
+  pid: number;
+  output: string;
+  exitCode: number | null;
+  log?: string;
+}
 export interface Turn {
   input: string;
   output?: string;
@@ -13,18 +25,27 @@ export interface Turn {
   tokens?: number;
   cost?: number;
   edits: string[];
+  before?: Record<string, string | null>;
+  commands?: { command: string; exitCode?: number | null; log?: string; pid?: number }[];
+  inventory?: Inventory;
 }
 export type Phase = 'starting' | 'running' | 'sleeping' | 'archived' | 'failed';
 export interface Branch {
   label: string;
   vm?: string;
   model: string;
+  reasoningEffort?: string;
   phase: Phase;
   turns: Turn[];
   files: Files;
   compute?: number;
   favorite?: boolean;
   attempts?: number;
+  root?: boolean;
+  previewPartial?: boolean;
+  inventoryEnabled?: boolean;
+  inventory?: Inventory;
+  inventoryError?: boolean;
 }
 export interface Experiment {
   id: string;
@@ -42,11 +63,15 @@ export interface Experiment {
   event: string;
   failure?: string;
   closed?: boolean;
+  parent?: string;
+  pendingPrompt?: { input: string; target: string };
 }
 export interface Provider {
   id: string;
   url: string;
   tokenEnv?: string;
+  tokenFile?: string;
+  reasoningEffort?: string;
   tools?: boolean;
   models: string[];
 }
@@ -60,6 +85,7 @@ export interface Settings {
 }
 export interface Catalog {
   busy: string[];
+  answering: string[];
   sources: Source[];
   models: string[];
   org?: string;

@@ -1,0 +1,411 @@
+.changeViewer {
+  flex: 1;
+  min-width: 0;
+}
+.mayorStrip,
+.diffTools,
+.fileHeading,
+.totals,
+.revisionLabels,
+.sampled,
+.counts,
+.fileList summary,
+.diffTools label,
+.fileList label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mayorStrip {
+  flex-wrap: wrap;
+  margin-bottom: 13px;
+  gap: 8px;
+}
+.mayorStrip button {
+  border: 1px solid var(--line);
+  padding: 7px 13px 7px 8px;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+  background: white;
+  color: #635f59;
+}
+.mayorStrip .face {
+  width: 26px;
+  height: 26px;
+}
+.mayorStrip button[aria-pressed="true"] {
+  border-color: #302f2c;
+  color: #232322;
+  box-shadow: inset 0 0 0 0.5px #302f2c;
+}
+.diffBox {
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: white;
+  overflow: hidden;
+}
+.diffTools {
+  padding: 12px 14px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--line);
+  gap: 14px;
+}
+.diffTools .switch {
+  gap: 2px;
+  padding: 3px;
+}
+.diffTools .switch button {
+  min-height: 29px;
+  font-size: 12px;
+  padding: 4px 10px;
+}
+.diffTools label,
+.fileList label {
+  color: var(--muted);
+  font-size: 12px;
+}
+.diffTools label {
+  max-width: 100%;
+  min-width: 0;
+}
+.diffTools select {
+  font-weight: 520;
+  max-width: 220px;
+  color: var(--ink);
+  padding: 8px;
+  background: white;
+  font-size: 13px;
+}
+.layouts {
+  margin-left: auto;
+}
+.diffLayout {
+  display: grid;
+  grid-template-columns: minmax(195px, 21%) minmax(0, 1fr);
+  min-height: 300px;
+}
+.fileList {
+  border-right: 1px solid var(--line);
+  padding: 17px 12px;
+  background: #fafaf8;
+  min-width: 0;
+}
+.totals {
+  justify-content: space-between;
+  padding: 0 5px;
+  font-size: 13px;
+}
+.counts {
+  font: 12px var(--mono);
+  letter-spacing: -0.02em;
+  gap: 7px;
+  white-space: nowrap;
+}
+.counts span:first-child,
+.added {
+  color: #177349;
+}
+.counts span:last-child,
+.removed {
+  color: #b5413a;
+}
+.fileList input {
+  width: auto;
+  accent-color: #262623;
+  margin: 0;
+}
+.fileList label {
+  margin: 12px 5px 16px;
+  cursor: pointer;
+  gap: 7px;
+}
+.fileList nav {
+  max-height: 48vh;
+  overflow: auto;
+}
+.fileList summary,
+.fileList button {
+  padding: 8px 5px;
+  gap: 6px;
+  justify-content: flex-start;
+  font: 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+.fileList button {
+  width: 100%;
+  text-align: left;
+  white-space: normal;
+}
+.fileList details > button,
+.fileList details > details {
+  margin-left: 16px;
+  width: calc(100% - 16px);
+}
+.fileList details[open] > summary > svg:first-child {
+  transform: rotate(90deg);
+}
+.fileList summary::-webkit-details-marker {
+  display: none;
+}
+.fileList svg {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+.fileList summary > span,
+.fileList button b {
+  margin-left: auto;
+  color: var(--muted);
+  font: 11px var(--mono);
+}
+.fileList button[aria-current="true"] {
+  background: #e9e9e2;
+  color: #151613;
+}
+.fileList button b.modified {
+  color: #95501e;
+}
+.fileHeading {
+  padding: 16px 19px;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.fileHeading code {
+  font-size: 13px;
+  min-width: 0;
+}
+.fileHeading .counts {
+  margin-left: auto;
+}
+.tag {
+  font-size: 11px;
+  padding: 3px 6px;
+  color: #735023;
+  background: #fbf1de;
+  border-radius: 5px;
+  text-transform: capitalize;
+}
+.revisionLabels {
+  background: #f7f7f4;
+  font-size: 12px;
+  border-block: 1px solid var(--line);
+  color: #595952;
+  padding: 0 15px;
+}
+.revisionLabels span {
+  padding: 10px 0;
+}
+.revisionLabels.split,
+.paired {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0;
+}
+.revisionLabels.split {
+  padding: 0;
+}
+.revisionLabels.split span {
+  padding-left: 15px;
+}
+.revisionLabels.split span + span,
+.paired > div + div {
+  border-left: 1px solid #deded7;
+}
+.codeBody {
+  max-height: 56dvh;
+  overflow: auto;
+}
+.codeLine {
+  display: grid;
+  grid-template-columns: 34px 34px 22px minmax(0, 1fr);
+  padding: 4px 0;
+  color: #272923;
+}
+.paired .codeLine {
+  grid-template-columns: 34px 22px minmax(0, 1fr);
+}
+.codeLine > span {
+  font: 11px / 1.85 var(--mono);
+  text-align: right;
+  color: #85877f;
+  user-select: none;
+}
+.codeLine > span:last-of-type {
+  text-align: center;
+}
+.codeLine code {
+  padding: 0 12px 0 1px;
+  white-space: pre-wrap;
+  tab-size: 2;
+  font: 12px / 1.7 var(--mono);
+  min-width: 0;
+}
+.noNewline {
+  color: #74736b;
+  font-size: 10px;
+}
+.codeLine.add > span:last-of-type {
+  color: #177349;
+}
+.codeLine.del > span:last-of-type {
+  color: #b5413a;
+}
+.blank {
+  background: repeating-linear-gradient(-45deg, #f7f7f5, #f7f7f5 4px, #f1f1ee 4px, #f1f1ee 5px);
+}
+.add {
+  background: #e6f6e9;
+}
+.del {
+  background: #ffebe7;
+}
+.add mark {
+  background: #b9ebc7;
+  color: #144629;
+}
+.del mark {
+  background: #ffcbc2;
+  color: #75251a;
+}
+.fold {
+  width: 100%;
+  border-radius: 0;
+  font-size: 12px;
+  background: #f3f5f6;
+  color: #525f6e;
+}
+.observations {
+  padding: 20px 22px;
+}
+.observations p,
+.diffBox .notice,
+.codeBody > p {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+  margin: 12px 0;
+  max-width: 85ch;
+}
+.diffBox .notice,
+.codeBody > p,
+.sampled {
+  padding: 12px 16px;
+  background: var(--surface);
+  border-radius: 9px;
+}
+.sampled {
+  margin: 16px 0;
+  font-size: 13px;
+}
+.systemChange {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.systemChange strong {
+  font-size: 12px;
+  margin-right: 8px;
+}
+.systemChange .del,
+.systemChange .add {
+  display: block;
+  padding: 7px 12px;
+  margin-top: 4px;
+}
+@media (max-width: 920px) {
+  .diffTools {
+    gap: 8px;
+    justify-content: space-between;
+  }
+  .diffTools label {
+    order: 3;
+    width: 100%;
+  }
+  .diffTools select {
+    width: 100%;
+    max-width: none;
+  }
+  .diffLayout {
+    display: block;
+  }
+  .fileList {
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+    padding: 12px;
+  }
+  .fileList nav {
+    max-height: 155px;
+  }
+  .fileList label {
+    margin: 8px 5px;
+  }
+  .mayorStrip {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .mayorStrip button {
+    font-size: 12px;
+    padding: 6px;
+    text-align: left;
+    justify-content: flex-start;
+  }
+  .fileHeading {
+    padding: 13px;
+  }
+}
+@media (max-width: 530px) {
+  .diffTools {
+    padding: 10px;
+  }
+  .diffTools .switch button {
+    font-size: 12px;
+    padding: 5px 7px;
+  }
+  .diffTools .switch button svg {
+    display: none;
+  }
+  .paired .codeLine {
+    grid-template-columns: 22px 12px minmax(0, 1fr);
+  }
+  .codeLine code {
+    padding-right: 5px;
+  }
+  .codeLine {
+    grid-template-columns: 26px 26px 18px minmax(0, 1fr);
+  }
+  .observations {
+    padding: 14px;
+  }
+}
+
+.changeViewer + .composeDock {
+  position: static;
+}
+.sampleHeading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.sampleHeading select {
+  max-width: 180px;
+  font-size: 13px;
+}
+@media (min-width: 981px) {
+  .codeBody {
+    max-height: clamp(265px, calc(100dvh - 555px), 660px);
+  }
+  .fileList nav {
+    max-height: clamp(240px, calc(100dvh - 548px), 660px);
+  }
+}
+@media (max-width: 740px) {
+  .composeDock:has(.resumeHint) .resumeHint {
+    font-size: 11px;
+  }
+  .codeBody {
+    max-height: none;
+    overflow: visible;
+  }
+}

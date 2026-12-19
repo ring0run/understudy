@@ -1,3 +1,4 @@
+import { changedPaths } from './files';
 import { randomBytes, randomInt } from 'node:crypto';
 import type { Experiment, Settings, Branch, Catalog, Turn } from './types';
 import type { Store } from './config';
@@ -7,6 +8,7 @@ import { answer, provider } from './models';
 const preview = ['sample/Harbor analyst', 'sample/Dispatch planner'];
 export class Lab {
   private jobs = new Map<string, Promise<void>>();
+  private active = new Map<string, Set<AbortController>>();
   constructor(
     readonly cfg: Settings,
     readonly store: Store,
@@ -25,6 +27,7 @@ export class Lab {
               branches: e.branches.map((b) => ({
                 ...b,
                 model: 'Hidden',
+                reasoningEffort: undefined,
                 turns: b.turns.map((t) => ({ ...t, cost: undefined, tokens: undefined, latency: undefined })),
               })),
             }
@@ -34,6 +37,7 @@ export class Lab {
       limit: this.cfg.limit,
       maxTurns: this.cfg.maxTurns,
       busy: [...this.jobs.keys()],
+      answering: [...this.active.keys()],
     };
   }
   find(id: string) {
@@ -61,7 +65,13 @@ export class Lab {
     await this.jobs.get(id);
     return this.find(id);
   }
+  stop(id: string) {
+    const controllers = this.active.get(id);
+    requireThat(controllers, 'No replies in progress.');
+    for (const c of controllers) c.abort();
+  }
   async settle() {
+    for (const id of this.active.keys()) this.stop(id);
     await Promise.all(this.jobs.values());
   }
   create(name: string, digest: string, models: string[], blind: boolean, practice = false) {
@@ -71,7 +81,6 @@ export class Lab {
     else {
       requireThat(this.cfg.orgId, 'Configure a dedicated Ring0 test organization.');
       requireThat(models.length >= 2 && models.length <= 4, 'Choose two to four models.');
-      for (const model of models) provider(this.cfg, model);
     }
     models = [...models];
     if (blind)
@@ -93,37 +102,113 @@ export class Lab {
       branches: models.map((model, i) => ({
         label: 'ABCD'[i],
         model,
+        reasoningEffort: practice ? undefined : provider(this.cfg, model).reasoningEffort,
         phase: practice ? 'running' : 'starting',
         turns: [],
         files: { ...source.files },
       })),
     };
+    return this.start(e);
+  }
+  resume(id: string, org: string | undefined, target: string, input: string) {
+    const previous = this.find(id);
+    requireThat(previous.closed, 'Archive this experiment before continuing it in a new run.');
+    requireThat(
+      !this.store.experiments.some((e) => e.parent === id && this.jobs.has(e.id)),
+      'A continuation is already starting.',
+    );
+    const live = previous.mode === 'ring0';
+    requireThat(
+      !live || (org && previous.org === org && org === this.cfg.orgId),
+      'Confirm the original test organization.',
+    );
+    requireThat(input.trim() && input.length <= 4000, 'Enter a follow-up of up to 4,000 characters.');
+    requireThat(target === 'all' || previous.branches.some((b) => b.label === target), 'Unknown mayor.');
+    const source = this.store.sources.find((v) => v.digest === previous.source.digest);
+    requireThat(
+      source && JSON.stringify(source.files) === JSON.stringify(previous.source.files),
+      'Original city context is missing or changed.',
+    );
+    const branches = previous.branches.map((b): Branch => {
+      const p = live ? provider(this.cfg, b.model) : undefined;
+      requireThat(
+        Object.entries(b.files).every(
+          ([path, text]) =>
+            typeof text === 'string' &&
+            path !== 'city.toml' &&
+            path.split('/').every((part) => part && !part.startsWith('.')),
+        ) && Buffer.byteLength(JSON.stringify(b.files)) <= 180 * 1024,
+        'The saved workspace cannot be restored safely.',
+      );
+      return {
+        label: b.label,
+        model: b.model,
+        reasoningEffort: b.reasoningEffort ?? p?.reasoningEffort,
+        files: { ...b.files },
+        turns: structuredClone(b.turns),
+        favorite: b.favorite,
+        attempts: 0,
+        phase: live ? 'starting' : 'running',
+      };
+    });
+    const name = previous.name.replace(/ · Continued( \d+)?$/, '');
+    const number =
+      1 + this.store.experiments.filter((e) => e.parent && e.name.startsWith(`${name} · Continued`)).length;
+    return this.start({
+      id: randomBytes(8).toString('hex'),
+      name: `${name} · Continued${number === 1 ? '' : ` ${number}`}`,
+      source,
+      mode: previous.mode,
+      org: previous.org,
+      created: Date.now(),
+      ttl: this.cfg.ttl,
+      limit: this.cfg.limit,
+      blind: previous.blind,
+      event: 'Restoring conversation',
+      branches,
+      parent: id,
+      pendingPrompt: { target, input: input.trim() },
+    });
+  }
+  private start(e: Experiment) {
     this.store.experiments.unshift(e);
-    if (practice) this.store.save();
+    if (e.mode === 'practice' && !e.pendingPrompt) this.store.save();
     else
       this.queue(e, async () => {
-        const fleet = this.connect();
+        let fleet: Fleet | null = null;
         try {
-          await fleet.create(e, (s) => {
-            e.event = s;
-            this.store.save();
-          });
-          e.event = 'Ready';
+          if (e.mode === 'ring0') {
+            fleet = this.connect();
+            await fleet.create(e, (s) => {
+              e.event = s;
+              this.store.save();
+            });
+          }
         } catch (err) {
           for (const b of e.branches) b.phase = 'failed';
           try {
-            await fleet.destroy(e);
+            if (fleet) await fleet.destroy(e);
             e.closed = true;
           } catch {
             throw new Problem(`${report(err)} Check Test Org cleanup. The VM TTL remains active.`);
           }
           throw err;
         }
+        const prompt = e.pendingPrompt;
+        if (prompt) {
+          e.pendingPrompt = undefined;
+          e.event = 'Comparing responses';
+          const targets = e.branches.filter((b) => prompt.target === 'all' || b.label === prompt.target);
+          const round = Date.now();
+          await Promise.all(targets.map((b) => this.turn(e, b, prompt.input, fleet, round)));
+        }
+        e.event = 'Ready';
       });
     return e.id;
   }
   act(id: string, action: string, target = 'all', input = '') {
     const e = this.find(id);
+    if (action === 'stop') return this.stop(id);
     requireThat(!this.jobs.has(id), 'This experiment is busy.');
     const branches = e.branches.filter((b) => target === 'all' || b.label === target);
     requireThat(branches.length, 'Unknown mayor.');
@@ -143,7 +228,7 @@ export class Lab {
     if (action === 'ask') {
       requireThat(input.trim() && input.length <= 4000, 'Enter a prompt up to 4,000 characters.');
       requireThat(
-        branches.every((b) => (b.attempts ?? b.turns.length) < this.cfg.maxTurns),
+        !this.cfg.maxTurns || branches.every((b) => (b.attempts ?? b.turns.length) < this.cfg.maxTurns),
         'Turn limit reached. Start a new comparison.',
       );
     }
@@ -166,7 +251,7 @@ export class Lab {
           if (action === 'ask') await this.turn(e, b, input.trim(), fleet, round);
           if (action === 'reset') {
             if (fleet) await fleet.reset(e, b);
-            b.files = { ...e.source.files };
+            b.files = fleet ? await fleet.context(e, b) : { ...e.source.files };
             b.turns = [];
             b.favorite = false;
             b.phase = 'running';
@@ -187,10 +272,24 @@ export class Lab {
     b.attempts = (b.attempts ?? b.turns.length) + 1;
     b.turns.push(t);
     this.store.save();
+    const controller = new AbortController();
+    const controllers = this.active.get(e.id) ?? new Set<AbortController>();
+    this.active.set(e.id, controllers);
+    controllers.add(controller);
     try {
       if (fleet) {
         b.files = await fleet.context(e, b);
-        await answer(this.cfg, b, t, (path, text) => fleet.edit(e, b, path, text));
+        await answer(
+          this.cfg,
+          b,
+          t,
+          async (command) => {
+            this.store.save();
+            return fleet.shell(e, b, command);
+          },
+          controller.signal,
+          Object.keys(e.source.files),
+        );
       } else {
         b.phase = 'running';
         t.output =
@@ -199,9 +298,27 @@ export class Lab {
             : '**Sample response**\n\nStart with the accessible sailings, then offer alternatives to flexible travelers.\n\nThis rehearsal uses a fixed example. Create a Ring0 experiment for live answers.';
       }
     } catch (err) {
-      t.error = report(err);
+      t.error = controller.signal.aborted
+        ? 'Stopped. Commands already started may continue on the VM.'
+        : report(err);
     } finally {
+      controllers.delete(controller);
+      if (!controllers.size) this.active.delete(e.id);
       t.latency = Math.max(0, Date.now() - t.started);
+      if (fleet && t.commands?.length) {
+        try {
+          const after = await fleet.context(e, b);
+          for (const path of changedPaths(b.files, after)) {
+            t.before ??= Object.create(null) as Record<string, string | null>;
+            t.before[path] = Object.hasOwn(b.files, path) ? b.files[path] : null;
+            t.edits.push(path);
+          }
+          b.files = after;
+        } catch {
+          b.previewPartial = true;
+        }
+      }
+      if (fleet && b.inventoryEnabled) t.inventory = await fleet.observe(e, b);
       this.store.save();
     }
   }

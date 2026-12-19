@@ -1,49 +1,127 @@
-"""Gas City starts this mayor. Only a local socket handles workspace operations."""
+"""The Gas City mayor runs Bash in its own guest. The controller only speaks JSON."""
 import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
+import tempfile
 import time
+
+sys.path.insert(0, "/opt/understudy")
+import inventory
 
 ROOT = Path("/workspace")
 BASE = Path("/opt/understudy")
 SOCKET = str(BASE / "mayor.sock")
 MANIFEST = BASE / "source.json"
 LIMIT = 256 * 1024
+RUNTIME_CONFIG = {"city.toml", "pack.toml", "packs.lock", "agents/mayor/agent.toml"}
 
 
-def checked(path):
-    parts = path.split("/")
-    if not path or any(x.startswith(".") or not x for x in parts) or path == "city.toml":
-        raise ValueError("invalid path")
-    target = ROOT / path
+def checked(name):
+    """Only used for the automatic workspace archive, never to scope Bash."""
+    if not name or any(x.startswith(".") or not x for x in name.split("/")) or name in RUNTIME_CONFIG:
+        raise ValueError("invalid archive path")
+    target = ROOT / name
     if target.resolve() != target or ROOT not in target.parents:
-        raise ValueError("invalid path")
+        raise ValueError("invalid archive path")
     return target
 
 
 def restore(files):
     for name, text in files.items():
         dest = checked(name)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text)
+        if text is None:
+            dest.unlink(missing_ok=True)
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text)
+
+
+def workspace(files):
+    """A bounded text preview for review. The VM can contain arbitrary other files."""
+    names = list(files)
+    partial = False
+    for folder, dirs, children in os.walk(ROOT, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "node_modules")
+        for name in sorted(children):
+            path = str((Path(folder) / name).relative_to(ROOT))
+            if name.startswith(".") or path in RUNTIME_CONFIG or path in files:
+                continue
+            if len(names) >= 256:
+                partial = True
+                break
+            names.append(path)
+        if partial:
+            break
+    result = {}
+    omitted = []
+    size = 0
+    for name in names:
+        try:
+            path = checked(name)
+            if not path.exists():
+                continue
+            if not path.is_file() or path.stat().st_size > 96 * 1024:
+                raise ValueError("non-preview file")
+            with path.open("rb") as stream:
+                text = stream.read(96 * 1024 + 1).decode()
+            length = len(json.dumps({name: text}, ensure_ascii=False).encode())
+            if "\0" in text or size + length > 160 * 1024:
+                raise ValueError("outside preview")
+            size += length
+            result[name] = text
+        except (OSError, ValueError, RuntimeError):
+            if len(omitted) < 16:
+                omitted.append(name[:256])
+            else:
+                partial = True
+    return {"files": result, "omitted": omitted, "partial": partial}
+
+
+def shell(command):
+    if os.geteuid() != 0:
+        raise ValueError("mayor must run as root")
+    # Keep the RPC responsive during installations and long builds. The command
+    # continues in the guest, with its log available even if the reply is short.
+    with tempfile.NamedTemporaryFile(prefix="mayor-", delete=False) as log:
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c", command], cwd=ROOT if ROOT.exists() else "/",
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True, env={**os.environ, "HOME": "/root", "SHELL": "/bin/bash"},
+            umask=0o022,
+        )
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+        with open(log.name, "rb") as stream:
+            raw = stream.read(32769)
+        output = raw[:32768].decode(errors="replace")
+        reply = {"pid": proc.pid, "exitCode": proc.returncode, "output": output}
+        if proc.returncode is None or len(raw) > 32768:
+            reply["log"] = log.name
+        else:
+            os.unlink(log.name)
+        return reply
 
 
 def respond(req, files):
     op = req["op"]
     if op == "status":
-        return {"ok": True, "role": os.environ.get("GC_AGENT", "mayor"), "pid": os.getpid()}
+        return {"ok": True, "inventory": inventory.BASELINE.exists(),
+                "role": os.environ.get("GC_AGENT"), "pid": os.getpid(),
+                "uid": os.geteuid(), "shell": "/bin/bash"}
+    if op == "bash":
+        return shell(req["command"])
+    if op == "inventory":
+        before = json.loads(inventory.BASELINE.read_text())
+        return inventory.compare(before, inventory.snapshot({str(ROOT / p) for p in files}))
     if op == "context":
-        return {name: checked(name).read_text() for name in files}
-    if op == "write":
-        name, text = req["path"], req["text"]
-        if name not in files or not name.startswith("project/") or len(text.encode()) > 16384:
-            raise ValueError("only existing project files are editable")
-        dest = checked(name)
-        temp = dest.with_suffix(dest.suffix + ".partial")
-        temp.write_text(text)
-        temp.replace(dest)
+        return workspace(files)
+    if op == "restore":
+        restore(req["files"])
         return {"ok": True}
     if op == "reset":
         restore(files)
@@ -53,7 +131,9 @@ def respond(req, files):
 
 def serve():
     files = json.loads(MANIFEST.read_text())
-    os.umask(0o077)
+    if not inventory.BASELINE.exists():
+        baseline = inventory.snapshot({str(ROOT / p) for p in files})
+        inventory.BASELINE.write_text(json.dumps(baseline))
     with socket.socket(socket.AF_UNIX) as server:
         Path(SOCKET).unlink(missing_ok=True)
         server.bind(SOCKET)
@@ -61,14 +141,14 @@ def serve():
         while True:
             client, _ = server.accept()
             with client:
-                client.settimeout(5)
+                client.settimeout(30)
                 try:
                     line = client.makefile("rb").readline(LIMIT)
                     data = respond(json.loads(line), files)
                     client.sendall(json.dumps(data, ensure_ascii=False).encode())
                 except (KeyError, ValueError, AttributeError, OSError, TypeError):
                     try:
-                        client.sendall(b'{"error":"Rejected workspace request"}')
+                        client.sendall(b'{"error":"Rejected guest request"}')
                     except OSError:
                         pass
 
@@ -76,7 +156,7 @@ def serve():
 def call():
     data = sys.stdin.buffer.read(LIMIT)
     with socket.socket(socket.AF_UNIX) as client:
-        for _ in range(100):
+        for _ in range(200):
             try:
                 client.connect(SOCKET)
                 break
@@ -84,13 +164,15 @@ def call():
                 time.sleep(.2)
         else:
             raise RuntimeError("Gas City mayor unavailable")
-        client.settimeout(5)
+        client.settimeout(35)
         client.sendall(data + b"\n")
         print(client.makefile("rb").read(LIMIT).decode())
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     if sys.argv[1] == "init":
+        subprocess.run(["/bin/bash", str(BASE / "boot.sh"), "init"], check=True)
         restore(json.loads(MANIFEST.read_text()))
     elif sys.argv[1] == "serve":
         serve()

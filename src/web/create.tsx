@@ -50,8 +50,8 @@ export function Library({ data, close }: { data: Catalog; close: () => void }) {
   return (
     <Dialog title="City library" close={close}>
       <p>
-        Open any file to review the exact context each mayor will receive. Only project files can change in a
-        branch.
+        Open any file to review the exact context each mayor will receive. Mayors can change any file on their
+        own VM.
       </p>
       {data.sources.map((s) => (
         <SourceView key={s.digest} source={s} />
@@ -115,8 +115,8 @@ export function NewRun({
                 <strong>Ring0</strong> · <code>{data.org}</code> · {data.ttl / 60} min lifetime
               </p>
               <p>
-                The seed receives these files, then each fork runs without outbound network access. Your
-                controller sends the files, prompts and history to the selected providers.
+                Each fork gives its mayor a root shell with internet access. Providers receive the selected
+                files, prompts, recent history and command output. Use data you trust and can share.
               </p>
               <ul>
                 {models.map((m, i) => (
@@ -124,8 +124,8 @@ export function NewRun({
                 ))}
               </ul>
               <p>
-                Branch compute limit ${data.limit.toFixed(2)}. Seed and model usage are billed separately. Up
-                to {data.maxTurns} prompts per mayor.
+                Branch compute limit ${data.limit.toFixed(2)}. Seed and model usage are billed separately.{' '}
+                {data.maxTurns > 0 && `Up to ${data.maxTurns} prompts per mayor.`}
               </p>
             </>
           )}

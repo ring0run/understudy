@@ -1,4 +1,6 @@
+import { changedPaths } from './files';
 import { Ring0Client, Ring0Error, type Sandbox, type RaceView } from '@ring0/sdk';
+import { isDeepStrictEqual } from 'node:util';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -22,7 +24,7 @@ const start = `systemd-run --unit=understudy --working-directory=/workspace /bin
 const prefix = (run: Experiment) => `understudy-${run.id}`;
 const nameOf = (run: Experiment, b: Branch) => `${prefix(run)}-${b.label.toLowerCase()}`;
 const missing = (e: unknown) => e instanceof Ring0Error && e.status === 404;
-export function verifyVM(vm: Sandbox, id: string, name: string, seed = false) {
+export function verifyVM(vm: Sandbox, id: string, name: string, seed = false, root = false) {
   requireThat(
     vm.id === id &&
       vm.name === name &&
@@ -35,7 +37,7 @@ export function verifyVM(vm: Sandbox, id: string, name: string, seed = false) {
   const policy = vm.network_policy;
   requireThat(
     policy?.inbound === 'ring0-only' &&
-      policy.outbound === (seed ? 'allow' : 'deny') &&
+      policy.outbound === (seed ? 'allow' : root ? 'open' : 'deny') &&
       !policy.credentials?.length,
     'Network policy mismatch. Refusing access.',
   );
@@ -65,7 +67,7 @@ export function verifyRace(run: Experiment, v: RaceView) {
   for (const b of run.branches) {
     const vm = v.branches.find((s) => s.name === nameOf(run, b));
     requireThat(vm && ids.delete(vm.id) && (!b.vm || b.vm === vm.id), 'Unexpected branch identity.');
-    verifyVM(vm, vm.id, nameOf(run, b));
+    verifyVM(vm, vm.id, nameOf(run, b), false, b.root);
   }
 }
 
@@ -100,10 +102,16 @@ export class Fleet {
     const res = await this.client.exec(id, {
       cmd: boot ? start : cmd,
       stdin: JSON.stringify(body),
-      timeout_secs: 35,
+      timeout_secs: 60,
       max_output_bytes: 262144,
     });
-    requireThat(!res.exit_code && !res.truncated, 'Gas City mayor unavailable. Check the branch service.');
+    requireThat(!res.truncated, 'The workspace reply exceeded its size limit.');
+    requireThat(
+      !res.exit_code,
+      boot
+        ? 'The Gas City mayor did not start. Check the branch service.'
+        : 'Workspace request failed. Check the branch service.',
+    );
     const data = JSON.parse(res.stdout);
     requireThat(!data.error, 'Workspace request rejected.');
     return data;
@@ -132,35 +140,49 @@ export class Fleet {
       !install.exit_code && install.stdout.includes('1.5.2'),
       'Gas City installation or checksum failed.',
     );
-    for (const name of ['worker.py', 'boot.sh', 'source.json']) {
+    for (const name of ['worker.py', 'inventory.py', 'boot.sh', 'source.json']) {
       const content = name === 'source.json' ? JSON.stringify(run.source.files) : runtime(name);
       await this.client.writeFile(seed.id, { path: `/opt/understudy/${name}`, content });
     }
     const restored = await this.client.exec(seed.id, 'python3 -I /opt/understudy/worker.py init && sync');
     requireThat(!restored.exit_code, 'Could not stage the approved files.');
     update('Forking isolated workspaces');
+    for (const b of run.branches) b.root = true;
     const race = await this.client.startRace(seed.id, {
       name: prefix(run),
       labels: run.branches.map((b) => nameOf(run, b)),
       count: run.branches.length,
       mode: 'disk_only',
-      network_policy: { inbound: 'ring0-only', outbound: 'deny' },
+      network_policy: { inbound: 'ring0-only', outbound: 'open' },
       max_compute_cost_usd: run.limit,
     });
     run.race = race.race.id;
     update('Checking branch isolation');
     verifyRace(run, race);
     for (const b of run.branches) b.vm = race.branches.find((s) => s.name === nameOf(run, b))?.id;
-    update('Starting the mayors');
     for (const b of run.branches) {
       requireThat(b.vm, 'Missing branch.');
+      update(`Starting mayor ${b.label}`);
       const ready = await this.rpc(b.vm, { op: 'status' }, true);
-      requireThat(ready.ok && ready.role === 'mayor', 'Missing mayor process.');
-      const context = await this.rpc(b.vm, { op: 'context' });
       requireThat(
-        JSON.stringify(context) === JSON.stringify(run.source.files),
-        'Context mismatch after fork.',
+        ready.ok && ready.role === 'mayor' && ready.uid === 0 && ready.shell === '/bin/bash',
+        'Missing root Gas City mayor.',
       );
+      const context = await this.preview(b.vm, b);
+      requireThat(isDeepStrictEqual(context, run.source.files), 'Context mismatch after fork.');
+      b.inventoryEnabled = ready.inventory === true;
+      if (run.parent) {
+        update('Restoring each mayor’s files');
+        const files = Object.fromEntries(
+          changedPaths(context, b.files).map((k) => [k, Object.hasOwn(b.files, k) ? b.files[k] : null]),
+        );
+        if (Object.keys(files).length)
+          requireThat((await this.rpc(b.vm, { op: 'restore', files })).ok, 'Could not restore workspace');
+        requireThat(
+          isDeepStrictEqual(await this.preview(b.vm, b), b.files),
+          'Restored files differ from the archive.',
+        );
+      }
       b.phase = 'running';
     }
     await this.client.destroySandbox(seed.id);
@@ -172,13 +194,37 @@ export class Fleet {
       'Branch unavailable.',
     );
     const vm = await this.client.getSandbox(b.vm);
-    verifyVM(vm, b.vm, nameOf(run, b));
+    verifyVM(vm, b.vm, nameOf(run, b), false, b.root);
     b.compute = vm.cost_usd;
     return vm;
+  }
+  async observe(run: Experiment, b: Branch) {
+    if (!b.inventoryEnabled) return;
+    try {
+      const vm = await this.vm(run, b);
+      if (vm.state !== 'running') return;
+      const data = z
+        .object({
+          changes: z
+            .array(
+              z.object({ path: z.string(), before: z.string().nullable(), after: z.string().nullable() }),
+            )
+            .max(150),
+          count: z.number(),
+          incomplete: z.boolean(),
+        })
+        .parse(await this.rpc(vm.id, { op: 'inventory' }));
+      b.inventory = { ...data, sampled: Date.now() };
+      b.inventoryError = false;
+      return b.inventory;
+    } catch {
+      b.inventoryError = true;
+    }
   }
   async refresh(run: Experiment, b: Branch) {
     const vm = await this.vm(run, b);
     b.phase = vm.state === 'running' ? 'running' : vm.state === 'hibernated' ? 'sleeping' : 'failed';
+    if (b.phase === 'running') await this.observe(run, b);
   }
   async power(run: Experiment, b: Branch, wake: boolean) {
     const vm = await this.vm(run, b);
@@ -188,29 +234,29 @@ export class Fleet {
     b.phase = wake ? 'running' : 'sleeping';
     return vm.id;
   }
+  private async preview(id: string, b: Branch): Promise<Files> {
+    const data = z
+      .object({ files: z.record(z.string(), z.string()), omitted: z.array(z.string()), partial: z.boolean() })
+      .parse(await this.rpc(id, { op: 'context' }));
+    b.previewPartial = data.partial || data.omitted.length > 0;
+    return data.files;
+  }
   async context(run: Experiment, b: Branch): Promise<Files> {
     const id = await this.power(run, b, true);
-    const files = z.record(z.string(), z.string()).parse(await this.rpc(id, { op: 'context' }));
-    requireThat(
-      Object.keys(files).length === Object.keys(run.source.files).length &&
-        Object.keys(files).every(
-          (k) =>
-            Object.hasOwn(run.source.files, k) &&
-            (k.startsWith('project/') || files[k] === run.source.files[k]),
-        ) &&
-        Buffer.byteLength(JSON.stringify(files)) <= 49152,
-      'Unexpected workspace contents. Reset this mayor.',
-    );
-    return files;
+    requireThat(b.root, 'This branch uses an older agent. Archive and continue to upgrade.');
+    return this.preview(id, b);
   }
-  async edit(run: Experiment, b: Branch, path: string, text: string) {
+  async shell(run: Experiment, b: Branch, command: string) {
     const vm = await this.vm(run, b);
-    requireThat(
-      Object.hasOwn(run.source.files, path) && path.startsWith('project/'),
-      'Edit outside project.',
-    );
-    const res = await this.rpc(vm.id, { op: 'write', path, text });
-    requireThat(res.ok, 'Workspace write failed.');
+    requireThat(b.root && vm.state === 'running', 'The root mayor is unavailable.');
+    return z
+      .object({
+        pid: z.number().int(),
+        output: z.string(),
+        exitCode: z.number().int().nullable(),
+        log: z.string().optional(),
+      })
+      .parse(await this.rpc(vm.id, { op: 'bash', command }));
   }
   async reset(run: Experiment, b: Branch) {
     const id = await this.power(run, b, true);

@@ -203,47 +203,121 @@ it('keeps cleanup errors visible and never exposes raw provider errors', async (
 function api(message: object) {
   return Response.json({ choices: [{ message }], usage: { cost: 0.001, total_tokens: 100 } });
 }
-function edit(path: string) {
+function commandCall(command: string, name = 'bash') {
   return api({
     tool_calls: [
       {
         id: '123',
         type: 'function',
-        function: { name: 'write_file', arguments: JSON.stringify({ path, text: 'new' }) },
+        function: { name, arguments: JSON.stringify({ command }) },
       },
     ],
   });
 }
-it('feeds back successful writes and aggregates inference metrics across calls', async () => {
+it('runs unrestricted guest commands through multiple tool rounds and reports usage', async () => {
   const branch = experiment().branches[0];
   branch.model = 'local/test';
-  const mock = vi
-    .fn()
-    .mockResolvedValueOnce(edit('project/incident.md'))
-    .mockResolvedValueOnce(api({ content: 'Saved' }));
+  const commands = ['id -u', 'df -h /', 'printf ok > /root/sample', 'cat /etc/os-release'];
+  const mock = vi.fn();
+  for (const command of commands) mock.mockResolvedValueOnce(commandCall(command));
+  mock.mockResolvedValueOnce(api({ content: 'Done' }));
   vi.stubGlobal('fetch', mock);
-  const write = vi.fn();
-  const turn = { input: 'update incident', started: 0, edits: [] };
-  await answer(cfg, branch, turn, write);
-  expect(turn).toMatchObject({ output: 'Saved', edits: ['project/incident.md'], tokens: 200, cost: 0.002 });
-  expect(write).toHaveBeenCalledOnce();
+  const shell = vi.fn(async () => ({ output: 'guest output', pid: 212, exitCode: 0 }));
+  const turn = { input: 'inspect the machine', started: 0, edits: [] };
+  await answer(cfg, branch, turn, shell);
+  expect(turn).toMatchObject({
+    output: 'Done',
+    edits: [],
+    tokens: 500,
+    cost: 0.005,
+    commands: commands.map((command) => ({ command, pid: 212, exitCode: 0 })),
+  });
+  expect(shell.mock.calls).toEqual(commands.map((c) => [c]));
   expect(mock.mock.calls[0][0]).toBe('http://127.0.0.1:1234/v1/chat/completions');
-  expect(mock.mock.calls[1][1].body).toContain('Saved in this branch');
+  const request = JSON.parse(mock.mock.calls[0][1].body);
+  expect(request.tools[0].function.name).toBe('bash');
+  expect(request).not.toHaveProperty('max_tokens');
+  expect(request).not.toHaveProperty('reasoning_effort');
+  expect(mock.mock.calls[1][1].body).toContain('guest output');
 });
-it('blocks unauthorized tools and bounds repeated edits', async () => {
+it('rejects unknown tools and stops dispatching commands on cancellation', async () => {
   const branch = experiment().branches[0];
   branch.model = 'local/test';
-  const write = vi.fn();
-  const run = () => answer(cfg, branch, { input: 'test', started: 1, edits: [] }, write);
-  for (const path of ['../city.toml', 'memory/MEMORY.md', 'project/new.md']) {
-    vi.stubGlobal('fetch', async () => edit(path));
-    await expect(run()).rejects.toThrow(/Blocked/);
+  const controller = new AbortController();
+  const shell = vi.fn(async () => {
+    controller.abort();
+    return { output: '', exitCode: null, log: '/tmp/progress', pid: 1 };
+  });
+  const run = () => answer(cfg, branch, { input: 'test', started: 1, edits: [] }, shell, controller.signal);
+  vi.stubGlobal('fetch', async () => commandCall('hello', 'unknown'));
+  await expect(run()).rejects.toThrow(/unsupported/);
+  expect(shell).not.toHaveBeenCalled();
+  const mock = vi.fn(async () => commandCall('sleep 30'));
+  vi.stubGlobal('fetch', mock);
+  await expect(run()).rejects.toMatchObject({ name: 'AbortError' });
+  expect(shell).toHaveBeenCalledOnce();
+  expect(mock).toHaveBeenCalledOnce();
+});
+it('routes commands as data to the owned root guest and rejects network or identity drift', async () => {
+  const e = experiment(),
+    b = e.branches[0];
+  const vm = view(e).branches[0];
+  b.root = true;
+  const open = { ...vm, network_policy: { inbound: 'ring0-only', outbound: 'open' } } as Sandbox;
+  const exec = vi.fn(async () => ({
+    exit_code: 0,
+    stdout: JSON.stringify({ output: '0', pid: 5, exitCode: 0 }),
+  }));
+  const getSandbox = vi.fn(async () => open);
+  const fleet = new Fleet(cfg, { listOrgs: async () => orgs, getSandbox, exec } as unknown as Ring0Client);
+  const script = 'printf \'%s\' "$HOME"\nid -u';
+  expect(await fleet.shell(e, b, script)).toMatchObject({ output: '0' });
+  expect(exec).toHaveBeenCalledWith(
+    b.vm,
+    expect.objectContaining({
+      cmd: 'python3 -I /opt/understudy/worker.py call',
+      stdin: JSON.stringify({ op: 'bash', command: script }),
+    }),
+  );
+  for (const patch of [
+    { id: 'other' },
+    { vlan_id: 'other' },
+    { network_policy: vm.network_policy },
+    { network_policy: { ...open.network_policy, inbound: 'open' } },
+  ]) {
+    getSandbox.mockResolvedValueOnce({ ...open, ...patch } as Sandbox);
+    await expect(fleet.shell(e, b, script)).rejects.toThrow();
   }
-  expect(write).not.toHaveBeenCalled();
-  const repeat = vi.fn(async () => edit('project/incident.md'));
-  vi.stubGlobal('fetch', repeat);
-  await expect(run()).rejects.toThrow(/limit/);
-  expect(repeat).toHaveBeenCalledTimes(3);
+  await expect(fleet.shell(e, { ...b }, script)).rejects.toThrow();
+  expect(exec).toHaveBeenCalledOnce();
+});
+it('records additions, deletions and edits once per prompt and keeps shell output out of the transcript', async () => {
+  const e = experiment(),
+    b = e.branches[0];
+  b.model = 'local/test';
+  const before = { ...b.files };
+  const after: Record<string, string> = { ...before, 'memory/MEMORY.md': 'updated', 'nested/new.txt': 'new' };
+  delete after['project/incident.md'];
+  const context = vi.fn().mockResolvedValueOnce(before).mockResolvedValueOnce(after);
+  const shell = vi.fn(async () => ({ output: 'private command result', exitCode: 0, pid: 2 }));
+  const current = new Lab(cfg, store, () => ({ context, shell }) as unknown as Fleet);
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockResolvedValueOnce(commandCall('bash project/work.sh'))
+      .mockResolvedValueOnce(api({ content: 'Saved' })),
+  );
+  current.act(e.id, 'ask', 'A', 'make edits');
+  await current.wait(e.id);
+  expect(b.turns[0].before).toEqual({
+    'memory/MEMORY.md': before['memory/MEMORY.md'],
+    'nested/new.txt': null,
+    'project/incident.md': before['project/incident.md'],
+  });
+  expect(b.files).toEqual(after);
+  expect(JSON.stringify(b.turns)).not.toContain('private command result');
+  expect(current.catalog().answering).toEqual([]);
 });
 it('rejects cross-site reads and writes, unconfirmed organization and arbitrary file paths', async () => {
   const app = server(lab);
@@ -273,19 +347,152 @@ it('rejects cross-site reads and writes, unconfirmed organization and arbitrary 
   }
 });
 
-it('supports read-only chat endpoints and rejects unsolicited writes', async () => {
-  const branch = experiment().branches[0];
-  branch.model = 'local/test';
+it('requires tool support before starting a live experiment', async () => {
   const readonly = { ...cfg, providers: [{ ...cfg.providers[0], tools: false }] };
+  const connect = vi.fn();
+  const current = new Lab(readonly, store, connect);
+  expect(() =>
+    current.create('test', store.sources[0].digest, ['local/test', 'local/second'], false),
+  ).toThrow(/tool calling/);
+  expect(connect).not.toHaveBeenCalled();
+  expect(store.experiments).toEqual([]);
+});
+
+it('continues from archived copies, preserving blind order and isolating each history without replay', async () => {
+  const original = experiment();
+  original.closed = true;
+  const file = 'project/incident.md';
+  for (const [i, b] of original.branches.entries()) {
+    b.phase = 'archived';
+    b.model = `local/${cfg.providers[0].models[i]}`;
+    b.files[file] = `private edit ${b.label}`;
+    b.attempts = cfg.maxTurns;
+    b.turns = [{ started: 1, input: 'first', output: `reply ${b.label}`, edits: [file] }];
+  }
+  const saved = structuredClone(original);
+  const mock = vi.fn(async () => api({ content: 'new reply' }));
+  vi.stubGlobal('fetch', mock);
+  const fleet = {
+    create: vi.fn(async () => {}),
+    context: async (_e: Experiment, b: Experiment['branches'][number]) => ({ ...b.files }),
+  };
+  const current = new Lab(cfg, store, () => fleet as unknown as Fleet);
+  expect(() => current.resume(original.id, 'org-other', 'all', 'test')).toThrow(/organization/);
+  expect(() => current.resume(original.id, cfg.orgId, 'all', '  ')).toThrow(/follow-up/);
+  expect(() => current.resume(original.id, cfg.orgId, 'C', 'test')).toThrow(/Unknown/);
+  expect(fleet.create).not.toHaveBeenCalled();
+  const id = current.resume(original.id, cfg.orgId, 'all', 'what next?');
+  expect(() => current.resume(original.id, cfg.orgId, 'all', 'what next?')).toThrow(/already/);
+  const e = await current.wait(id);
+  expect(e.failure).toBeUndefined();
+  expect(e.pendingPrompt).toBeUndefined();
+  expect(mock).toHaveBeenCalledTimes(2);
+  for (const [i, b] of e.branches.entries()) {
+    expect(b.vm).toBeUndefined();
+    expect(b.model).toBe(original.branches[i].model);
+    expect(b.turns.map((t) => t.input)).toEqual(['first', 'what next?']);
+    expect(b.attempts).toBe(1);
+    const messages = JSON.parse(vi.mocked(fetch).mock.calls[i][1]?.body as string).messages;
+    expect(messages).toHaveLength(4);
+    expect(messages[0].content).toContain(`private edit ${b.label}`);
+    expect(messages[0].content).not.toContain(`private edit ${e.branches[1 - i].label}`);
+    expect(messages[2].content).toBe(`reply ${b.label}`);
+  }
+  expect(current.catalog().experiments[0].branches[0].model).toBe('Hidden');
+  expect(e.parent).toBe(original.id);
+  e.branches[0].files[file] = 'changed';
+  expect(original).toEqual(saved);
+  expect(new Store(dir).experiments[1]).toEqual(saved);
+});
+it('restores new files and memory but refuses traversal in an archive', async () => {
+  const id = practice();
+  const e = lab.find(id);
+  expect(() => lab.resume(id, undefined, 'A', 'question')).toThrow(/Archive/);
+  lab.act(id, 'archive');
+  await lab.wait(id);
+  const next = await lab.wait(lab.resume(id, undefined, 'B', 'question'));
+  expect(next.branches.map((b) => b.turns.length)).toEqual([0, 1]);
+  e.branches[0].files['memory/MEMORY.md'] = 'different';
+  e.branches[0].files['new/notes.txt'] = 'new';
+  const restored = await lab.wait(lab.resume(id, undefined, 'A', 'next'));
+  expect(restored.branches[0].files).toEqual(e.branches[0].files);
+  e.branches[0].files['../unsafe'] = 'outside';
+  expect(() => lab.resume(id, undefined, 'A', 'question')).toThrow(/safely/);
+});
+
+it('keeps a custom provider key on the controller and routes each request only to its configured endpoint', async () => {
+  const tokenFile = join(dir, 'custom.key');
+  const token = 'test-only-provider-token';
+  writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+  const custom = {
+    id: 'custom',
+    url: 'https://inference.example.test/v1/',
+    tokenFile,
+    reasoningEffort: 'xhigh',
+    models: ['test', 'second', 'third'],
+  };
+  const settings = { ...cfg, providers: [...cfg.providers, custom] };
+  const current = new Lab(settings, store, () => ({ create: async () => {} }) as unknown as Fleet);
+  const id = current.create(
+    'custom',
+    store.sources[0].digest,
+    custom.models.map((m) => `custom/${m}`),
+    false,
+  );
+  const e = await current.wait(id);
+  expect(e.branches.map((b) => b.reasoningEffort)).toEqual(['xhigh', 'xhigh', 'xhigh']);
+  current.act(id, 'blind');
+  expect(current.catalog().experiments[0].branches[0].reasoningEffort).toBeUndefined();
   const mock = vi
     .fn()
-    .mockResolvedValueOnce(api({ content: 'A reply', tool_calls: null }))
-    .mockResolvedValueOnce(edit('project/incident.md'));
+    .mockResolvedValueOnce(commandCall('id -u'))
+    .mockResolvedValueOnce(api({ content: 'root' }));
   vi.stubGlobal('fetch', mock);
-  const write = vi.fn();
-  const ask = () => answer(readonly, branch, { input: 'hello', started: 1, edits: [] }, write);
-  await ask();
-  expect(JSON.parse(mock.mock.calls[0][1].body)).not.toHaveProperty('tools');
-  await expect(ask()).rejects.toThrow(/read-only/);
-  expect(write).not.toHaveBeenCalled();
+  const shell = vi.fn(async () => ({ output: '0', pid: 1, exitCode: 0 }));
+  const turn = { input: 'check', started: 1, edits: [] };
+  await answer(settings, e.branches[0], turn, shell);
+  expect(mock).toHaveBeenCalledTimes(2);
+  for (const [url, request] of mock.mock.calls) {
+    expect(url).toBe('https://inference.example.test/v1/chat/completions');
+    expect(request.headers.Authorization).toBe(`Bearer ${token}`);
+    expect(request.redirect).toBe('error');
+    expect(request.body).not.toContain(token);
+    expect(JSON.parse(request.body)).toMatchObject({ model: 'test', reasoning_effort: 'xhigh' });
+  }
+  expect(JSON.stringify([current.catalog(), shell.mock.calls, turn])).not.toContain(token);
+  expect(JSON.stringify(current.catalog())).not.toContain(tokenFile);
+});
+it('rejects missing, shared, empty or linked inference key files before provisioning', () => {
+  const tokenFile = join(dir, 'provider.key');
+  const connect = vi.fn();
+  const current = new Lab({ ...cfg, providers: [{ ...cfg.providers[0], tokenFile }] }, store, connect);
+  const start = () => current.create('test', store.sources[0].digest, ['local/test', 'local/second'], false);
+  expect(start).toThrow(/key file/);
+  writeFileSync(tokenFile, 'invalid', { mode: 0o644 });
+  expect(start).toThrow(/key file/);
+  rmSync(tokenFile);
+  writeFileSync(tokenFile, '\n', { mode: 0o600 });
+  expect(start).toThrow(/key file/);
+  rmSync(tokenFile);
+  const target = join(dir, 'other.key');
+  writeFileSync(target, 'value', { mode: 0o600 });
+  symlinkSync(target, tokenFile);
+  expect(start).toThrow(/key file/);
+  expect(connect).not.toHaveBeenCalled();
+});
+
+it('reports an invalidated upstream login without forwarding the gateway response or retrying', async () => {
+  const branch = experiment().branches[0];
+  branch.model = 'local/test';
+  const mock = vi.fn(async () =>
+    Response.json(
+      { error: { message: 'auth_unavailable: refresh_token_invalidated private details' } },
+      { status: 503 },
+    ),
+  );
+  vi.stubGlobal('fetch', mock);
+  await expect(answer(cfg, branch, { input: 'test', started: 1, edits: [] }, vi.fn())).rejects.toThrow(
+    /^The inference gateway needs a new upstream login for this model \(HTTP 503\)\.$/,
+  );
+  expect(mock).toHaveBeenCalledOnce();
 });

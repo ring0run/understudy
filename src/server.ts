@@ -19,9 +19,17 @@ const create = z
 const action = z
   .object({
     id: z.string(),
-    action: z.enum(['ask', 'favorite', 'blind', 'archive', 'sleep', 'wake', 'reset', 'refresh']),
+    action: z.enum(['ask', 'stop', 'favorite', 'blind', 'archive', 'sleep', 'wake', 'reset', 'refresh']),
     target: z.enum(['A', 'B', 'C', 'D', 'all']).optional(),
     input: z.string().max(4000).optional(),
+  })
+  .strict();
+const followUp = action
+  .pick({ id: true })
+  .extend({
+    org: z.string().optional(),
+    target: z.enum(['A', 'B', 'C', 'D', 'all']),
+    input: z.string().trim().min(1).max(4000),
   })
   .strict();
 const mime: Record<string, string> = {
@@ -86,6 +94,12 @@ export function server(lab: Lab) {
         const c = create.parse(JSON.parse(body));
         requireThat(c.practice || c.org === lab.cfg.orgId, 'Review the current organization.');
         const id = lab.create(c.name, c.digest, c.models, c.blind, c.practice);
+        res.end(JSON.stringify({ id }));
+        return;
+      }
+      if (url === '/api/continue') {
+        const c = followUp.parse(JSON.parse(body));
+        const id = lab.resume(c.id, c.org, c.target, c.input);
         res.end(JSON.stringify({ id }));
         return;
       }

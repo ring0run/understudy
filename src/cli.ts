@@ -128,6 +128,15 @@ program
       ),
     );
   });
+program
+  .command('continue <id> <prompt>')
+  .description('Restore an archive into new workspaces and send one follow-up')
+  .option('--org <id>', 'Confirm the original test organization for paid VMs')
+  .option('--target <label>', 'One mayor A–D or all', 'all')
+  .action(async (id, prompt, opts) => {
+    const lab = writer();
+    await result(lab, lab.resume(id, opts.org, opts.target, prompt));
+  });
 for (const action of ['ask', 'sleep', 'wake', 'refresh', 'reset', 'archive', 'blind']) {
   program
     .command(`${action} <id>${action === 'ask' ? ' <prompt>' : ''}`)

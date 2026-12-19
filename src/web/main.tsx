@@ -1,3 +1,4 @@
+import { changedPaths } from '../files';
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
@@ -32,6 +33,7 @@ import './style.css';
 import type { Catalog, Experiment } from '../types';
 import { Card, Composer, Pager, type Action } from './compare';
 import { Dialog, Library, NewRun, SourceView } from './create';
+import { ChangeViewer } from './changes';
 
 const fixture = '17ec5b5262284453cc54f9b96678b9678f948ad93a324de63b88dd36a12140af';
 async function request<T>(path: string, body?: object): Promise<T> {
@@ -101,13 +103,14 @@ function Guide({ close }: { close: () => void }) {
     <Dialog title="How to compare mayors" close={close}>
       <h3>1. Start with shared context</h3>
       <p>
-        Choose a staged city and two to four models. Each runs against a separate copy of the same files.
-        Local rehearsal gives fixed examples.
+        Choose a staged city and two to four models. Each runs against a separate copy of the same files. On
+        Ring0, every mayor can run Bash as root and access the internet. Local rehearsal gives fixed examples.
       </p>
       <h3>2. Try the same work</h3>
       <p>
-        Send a prompt to all mayors or talk to one. Use ⌘ or Ctrl + Enter to send. Try asking for an edit to a
-        project file. Review the results under Changes.
+        Send a prompt to all mayors or talk to one. Press Enter to send or Shift + Enter for a new line. Try
+        asking for the free disk space, or an edit to a project file. See commands under Activity and files
+        under Changes.
       </p>
       <h3>3. Judge before revealing</h3>
       <p>
@@ -116,8 +119,9 @@ function Guide({ close }: { close: () => void }) {
       </p>
       <h3>4. Finish the run</h3>
       <p>
-        Archive removes the Ring0 VMs and keeps local transcripts. Run again creates fresh workspaces. It
-        never resends prompts automatically.
+        Archive removes the Ring0 VMs. Type a follow-up and choose Continue to restore personal transcripts
+        and saved workspace text into new VMs. Services and system changes end with the VM. Start fresh uses
+        the original files with empty conversations.
       </p>
     </Dialog>
   );
@@ -128,7 +132,9 @@ function Workbench({
   busy,
   act,
   open,
+  data,
 }: {
+  data: Catalog;
   e: Experiment;
   busy: boolean;
   act: Action;
@@ -137,15 +143,13 @@ function Workbench({
   const [view, setView] = useState('Compare');
   const [index, setIndex] = useState<number | null>(null);
   const [focus, setFocus] = useState('');
+  const [diffLabel, setDiffLabel] = useState('');
   const rounds = [
     ...new Map(e.branches.flatMap((b) => b.turns.map((t) => [t.started, t.input] as const))).entries(),
   ].sort((a, b) => a[0] - b[0]);
   const at = Math.min(index ?? Infinity, rounds.length - 1);
   const current = rounds[at];
-  const changes = e.branches.reduce(
-    (count, b) => count + Object.keys(b.files).filter((f) => b.files[f] !== e.source.files[f]).length,
-    0,
-  );
+  const changes = e.branches.reduce((count, b) => count + changedPaths(e.source.files, b.files).length, 0);
   const rehearsal = e.mode === 'practice';
   return (
     <div className="workspace">
@@ -159,12 +163,18 @@ function Workbench({
             </button>{' '}
             <i /> {e.branches.length} mayors <i /> {rehearsal ? 'Scripted rehearsal' : 'Ring0'} <i />{' '}
             {e.closed ? 'Archived' : e.event}
+            {!e.closed && e.mode === 'ring0' && e.branches.every((b) => b.root) && (
+              <>
+                <i />
+                Root · Internet on
+              </>
+            )}
           </div>
         </div>
         <div className="commands">
           {e.closed ? (
             <button type="button" className="primary" onClick={() => open('replay')}>
-              <Play /> Run again
+              <Play /> Start fresh
             </button>
           ) : (
             <>
@@ -201,6 +211,11 @@ function Workbench({
         <small className="running">
           <LoaderCircle className="spin" />
           {e.event}
+          {data.answering?.includes(e.id) && (
+            <button type="button" onClick={() => act('stop')}>
+              Stop replies
+            </button>
+          )}
         </small>
       )}
       <div className="tabs">
@@ -235,42 +250,46 @@ function Workbench({
           <p>{current[1]}</p>
         </div>
       )}
-      <div className={`panels ${focus ? 'single' : ''}`}>
-        {e.branches
-          .filter((b) => !focus || focus === b.label)
-          .map((b) => (
-            <Card
-              key={b.label}
-              b={b}
-              e={e}
-              act={act}
-              busy={busy}
-              view={view}
-              turn={b.turns.find((t) => t.started === current?.[0])}
-              focus={!!focus}
-              expand={() => setFocus(focus ? '' : b.label)}
-              edits={() => setView('Changes')}
-            />
-          ))}
-      </div>
-      {e.closed ? (
-        <div className="archiveNote">
-          <Archive /> Archived locally · {rehearsal ? 'Scripted answers' : 'No active VMs'}
-          <button type="button" onClick={() => open('replay')}>
-            Start a fresh comparison <ArrowUpRight />
-          </button>
-        </div>
+      {view === 'Changes' ? (
+        <ChangeViewer e={e} initial={diffLabel} />
       ) : (
-        <Composer
-          e={e}
-          act={act}
-          busy={busy}
-          after={() => {
-            setIndex(null);
-            setView('Compare');
-          }}
-        />
+        <div className={`panels ${focus ? 'single' : ''}`}>
+          {e.branches
+            .filter((b) => !focus || focus === b.label)
+            .map((b) => (
+              <Card
+                key={b.label}
+                b={b}
+                e={e}
+                act={act}
+                busy={busy}
+                view={view}
+                turn={b.turns.find((t) => t.started === current?.[0])}
+                focus={!!focus}
+                expand={() => setFocus(focus ? '' : b.label)}
+                edits={() => {
+                  setDiffLabel(b.label);
+                  setView('Changes');
+                }}
+              />
+            ))}
+        </div>
       )}
+      <Composer
+        key={busy && e.pendingPrompt ? 'queued' : 'draft'}
+        e={e}
+        act={act}
+        busy={busy}
+        ttl={data.ttl}
+        org={data.org}
+        limit={data.limit}
+        maxTurns={data.maxTurns}
+        after={() => {
+          setIndex(null);
+          setView('Compare');
+          setFocus('');
+        }}
+      />
     </div>
   );
 }
@@ -325,11 +344,14 @@ function App() {
   };
   const close = () => setDialog('');
   const act: Action = async (action, target, input) => {
-    if (busy) return false;
+    if (busy && action !== 'stop') return false;
     setPending(true);
     setError('');
     try {
-      await request('action', { id: e.id, action, target, input });
+      if (action === 'continue') {
+        const next = await request<{ id: string }>('continue', { id: e.id, target, input, org: data.org });
+        select(next.id);
+      } else await request('action', { id: e.id, action, target, input });
       await refresh();
       return true;
     } catch (err) {
@@ -429,7 +451,7 @@ function App() {
           </div>
         )}
         {e ? (
-          <Workbench key={e.id} e={e} act={act} busy={busy} open={open} />
+          <Workbench key={e.id} e={e} data={data} act={act} busy={busy} open={open} />
         ) : (
           <div className="welcome">
             <div className="mark">

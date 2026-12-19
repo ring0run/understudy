@@ -3,7 +3,6 @@
   "keyFile": "ring0-test.key",
   "ttl": 3600,
   "limit": 0.5,
-  "maxTurns": 12,
   "providers": [
     {
       "id": "openrouter",
@@ -13,7 +12,6 @@
     },
     {
       "id": "local",
-      "tools": false,
       "url": "http://127.0.0.1:11434/v1",
       "models": ["qwen3:8b"]
     }

@@ -31,32 +31,36 @@ const config = z
     keyFile: z.string().optional(),
     providers: z
       .array(
-        z.object({
-          id: z.string().regex(/^[a-z][a-z0-9-]{0,30}$/),
-          url: z
-            .string()
-            .url()
-            .refine((url) => {
-              const u = new URL(url);
-              return (
-                !u.username &&
-                !u.password &&
-                !u.hash &&
-                !u.search &&
-                (u.protocol === 'https:' ||
-                  (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)))
-              );
-            }),
-          tools: z.boolean().optional(),
-          tokenEnv: z
-            .string()
-            .regex(/^[A-Za-z_][\w]*$/)
-            .optional(),
-          models: z.array(model).min(1),
-        }),
+        z
+          .object({
+            id: z.string().regex(/^[a-z][a-z0-9-]{0,30}$/),
+            url: z
+              .string()
+              .url()
+              .refine((url) => {
+                const u = new URL(url);
+                return (
+                  !u.username &&
+                  !u.password &&
+                  !u.hash &&
+                  !u.search &&
+                  (u.protocol === 'https:' ||
+                    (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)))
+                );
+              }),
+            tools: z.boolean().optional(),
+            reasoningEffort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']).optional(),
+            tokenFile: z.string().min(1).optional(),
+            tokenEnv: z
+              .string()
+              .regex(/^[A-Za-z_][\w]*$/)
+              .optional(),
+            models: z.array(model).min(1),
+          })
+          .refine((p) => !(p.tokenFile && p.tokenEnv), 'Choose one provider key source.'),
       )
       .default([]),
-    maxTurns: z.number().int().min(1).max(100).default(12),
+    maxTurns: z.number().int().nonnegative().default(0),
     ttl: z.number().int().min(600).max(86400).default(3600),
     limit: z.number().min(0.05).max(20).default(0.5),
   })
@@ -74,10 +78,16 @@ export function key(cfg: Settings) {
     if (!process.env.UNDERSTUDY_RING0_KEY) throw Error('Missing UNDERSTUDY_RING0_KEY');
     return process.env.UNDERSTUDY_RING0_KEY;
   }
-  const path = resolve(home, cfg.keyFile);
+  return privateToken(cfg.keyFile);
+}
+export function privateToken(file: string) {
+  const path = resolve(home, file);
   const st = lstatSync(path);
-  if (!st.isFile() || (st.mode & 0o077) !== 0) throw Error('Require a regular, owner-only Ring0 key file');
-  return readFileSync(path, 'utf8').trim();
+  if (!st.isFile() || (st.mode & 0o077) !== 0 || st.uid !== process.getuid?.())
+    throw Error('Require a regular, owner-only key file');
+  const token = readFileSync(path, 'utf8').trim();
+  if (!token || /[\r\n]/.test(token)) throw Error('Expected a single key');
+  return token;
 }
 export const fixturePaths = [
   'agents/mayor/prompt.template.md',
