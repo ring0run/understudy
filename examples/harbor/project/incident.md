@@ -1,0 +1,1 @@
+Friday, 16:45. The Kestrel needs inspection. Its 17:30 sailing is cancelled. The 61 affected bookings include a school group of 28 and three wheelchair users. Accessible buses can move up to 40 people between piers in 12 minutes. No standby vessel is available. No passengers have been rebooked.

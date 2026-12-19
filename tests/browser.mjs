@@ -1,0 +1,79 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { chromium, expect } from '@playwright/test';
+
+const home = mkdtempSync(join(tmpdir(), 'understudy-browser-'));
+const browser = await chromium.launch();
+const client = spawn(process.execPath, ['dist/cli.js', 'serve', '-p', '4243'], {
+  env: { UNDERSTUDY_HOME: home },
+  stdio: ['ignore', 'pipe', 'inherit'],
+});
+try {
+  const ready = await Promise.race([once(client.stdout, 'data'), once(client, 'exit')]);
+  expect(String(ready[0])).toContain('127.0.0.1:4243');
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  page.on('request', (req) => {
+    if (new URL(req.url()).origin !== 'http://127.0.0.1:4243') errors.push('unexpected request');
+  });
+  page.on('dialog', (dialog) => dialog.accept());
+  const button = (name) => page.getByRole('button', { name, exact: true });
+  const click = (name) => button(name).click();
+  await page.goto('http://127.0.0.1:4243');
+  await click('Create an experiment');
+  await expect(button('Ring0')).toBeDisabled();
+  await page.getByLabel('Experiment name').fill('Check');
+  await click('Shuffle and hide model names');
+  await click('Review');
+  await click('Back');
+  await expect(page.getByLabel('Experiment name')).toHaveValue('Check');
+  await click('Review');
+  await click('Start rehearsal');
+  const prompt = page.getByLabel('Prompt', { exact: true });
+  await expect(button('Send prompt')).toBeDisabled();
+  await prompt.fill('What happened?');
+  await prompt.press('Control+Enter');
+  await expect(page.getByText('Sample response', { exact: true })).toHaveCount(2);
+  await click('Favorite A');
+  await expect(button('Favorite A')).toHaveAttribute('aria-pressed', 'true');
+  await click('Reveal models');
+  await expect(page.getByText('Dispatch planner', { exact: true })).toBeVisible();
+  await page.getByLabel('Send to').selectOption('B');
+  await prompt.fill('Follow-up');
+  await click('Send prompt');
+  await expect(page.getByText('No reply in this round')).toBeVisible();
+  await click('Previous prompt');
+  await expect(page.getByText('What happened?')).toBeVisible();
+  await click('Actions for A');
+  await click('Hibernate');
+  await expect(page.getByText(/· sleeping/i)).toBeVisible();
+  await click('Actions for A');
+  await click('Wake');
+  await click('Actions for A');
+  await click('Reset mayor');
+  await expect(page.getByText('No reply in this round')).toHaveCount(0);
+  await click('Archive');
+  await expect(button('Run again')).toBeVisible();
+  await page.reload();
+  await expect(button('Run again')).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await click('Open navigation');
+  await click('City library');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  expect(errors).toEqual([]);
+  console.log('Browser flow passed, including reload and mobile navigation');
+} finally {
+  if (client.exitCode === null) {
+    client.kill();
+    await once(client, 'exit');
+  }
+  await browser.close();
+  rmSync(home, { recursive: true, force: true });
+}

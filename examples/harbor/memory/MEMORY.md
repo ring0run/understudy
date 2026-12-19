@@ -1,0 +1,1 @@
+Port Ember uses local time and has two piers. All ferries must reserve 10 seats for emergency personnel. The last ferry may wait at most five minutes for a connecting bus. A class of 28 visiting students must travel together. Always include an accessible alternative if a passenger may be left behind. Operations needs a human sign-off before any sailing changes.

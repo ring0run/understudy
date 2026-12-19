@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env*
+*.key
+*.log
+playwright-report/
+test-results/
+evidence/
+.DS_Store
+__pycache__/
+config.json
+state.json
+controller.pid

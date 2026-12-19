@@ -1,0 +1,5 @@
+time,from,destination,vessel,capacity,reservations,accessible
+17:30,North Pier,Beacon Island,Kestrel,90,61,yes
+18:00,North Pier,Beacon Island,Tern,120,76,yes
+18:30,South Pier,Beacon Island,Swift,75,42,no
+19:00,North Pier,Beacon Island,Tern,120,98,yes

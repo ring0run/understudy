@@ -1,0 +1,16 @@
+*
+!package*.json
+!src/
+!src/**
+!runtime/
+!runtime/**
+!examples/
+!examples/**
+!tests/
+!tests/**
+!vite.config.ts
+!biome.json
+!tsconfig.json
+**/__pycache__
+**/*.key
+**/.env*
