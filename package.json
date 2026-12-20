@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Compare independent Gas City mayors on Ring0",
+  "description": "Compare models on independent copies of an agent workspace on Ring0",
   "engines": {
     "node": ">=22.14"
   },

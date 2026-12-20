@@ -1,4 +1,4 @@
-"""The Gas City mayor runs Bash in its own guest. The controller only speaks JSON."""
+"""The agent runs Bash in its own guest. The controller only speaks JSON."""
 import json
 import os
 from pathlib import Path
@@ -82,7 +82,7 @@ def workspace(files):
 
 def shell(command):
     if os.geteuid() != 0:
-        raise ValueError("mayor must run as root")
+        raise ValueError("agent must run as root")
     # Keep the RPC responsive during installations and long builds. The command
     # continues in the guest, with its log available even if the reply is short.
     with tempfile.NamedTemporaryFile(prefix="mayor-", delete=False) as log:
@@ -111,7 +111,7 @@ def respond(req, files):
     op = req["op"]
     if op == "status":
         return {"ok": True, "inventory": inventory.BASELINE.exists(),
-                "role": os.environ.get("GC_AGENT"), "pid": os.getpid(),
+                "role": os.environ.get("GC_AGENT", "agent"), "pid": os.getpid(),
                 "uid": os.geteuid(), "shell": "/bin/bash"}
     if op == "bash":
         return shell(req["command"])
@@ -163,7 +163,7 @@ def call():
             except (ConnectionRefusedError, FileNotFoundError):
                 time.sleep(.2)
         else:
-            raise RuntimeError("Gas City mayor unavailable")
+            raise RuntimeError("agent unavailable")
         client.settimeout(35)
         client.sendall(data + b"\n")
         print(client.makefile("rb").read(LIMIT).decode())
@@ -172,7 +172,8 @@ def call():
 if __name__ == "__main__":
     os.umask(0o077)
     if sys.argv[1] == "init":
-        subprocess.run(["/bin/bash", str(BASE / "boot.sh"), "init"], check=True)
+        if sys.argv[2:] != ["workspace"]:
+            subprocess.run(["/bin/bash", str(BASE / "boot.sh"), "init"], check=True)
         restore(json.loads(MANIFEST.read_text()))
     elif sys.argv[1] == "serve":
         serve()

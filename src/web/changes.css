@@ -409,3 +409,12 @@
     overflow: visible;
   }
 }
+
+.mayorStrip:has(:nth-child(5)) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mayorStrip:has(:nth-child(5)) button {
+  padding: 5px 8px 5px 4px;
+}

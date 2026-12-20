@@ -12,7 +12,8 @@ import { homedir } from 'node:os';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import type { Files, Source, Experiment, Settings } from './types';
+import { eligible, stage, maxFileBytes, maxFiles, legacyHarbor, type Selection } from './context';
+import type { Runtime, Source, Experiment, Settings } from './types';
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const home = process.env.UNDERSTUDY_HOME || join(homedir(), '.config', 'understudy');
 export function save(file: string, data: unknown) {
@@ -94,45 +95,32 @@ export const fixturePaths = [
   'memory/MEMORY.md',
   'project/incident.md',
   'project/sailings.csv',
+  'project/passenger-groups.csv',
+  'project/dispatch-log.md',
+  'memory/boarding.md',
 ];
-export function capture(folder: string, name: string, selected: string[]): Source {
-  const base = realpathSync(folder);
-  if (!lstatSync(join(base, 'city.toml')).isFile()) throw Error('Expected a Gas City folder with city.toml');
-  if (!selected.length || selected.length > 40) throw Error('Choose 1–40 text files');
-  const files: Files = {};
-  for (const path of [...new Set(selected)].sort()) {
-    if (
-      !/^(?:[A-Za-z0-9_-][\w.-]*\/)*[A-Za-z0-9_-][\w.-]*\.(md|txt|csv|json|ts|js|css|py|go|rs|html|sql|yaml|yml|toml)$/i.test(
-        path,
-      ) ||
-      /secret|token|credential|password|auth\.json|^city\.toml$/i.test(path)
-    )
-      throw Error('Unsafe import path');
-    const file = resolve(base, path);
-    if (realpathSync(file) !== file || !lstatSync(file).isFile() || lstatSync(file).size > 16384)
-      throw Error('Only regular non-symlink files up to 16 KiB');
-    const text = readFileSync(file, 'utf8').replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-    if (
-      text.includes('\0') ||
-      /\uFFFD|-----BEGIN .*PRIVATE KEY|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|ring0_live_|AKIA)[\w-]{10,}|(?:api[_-]?key|password|secret|token)\s*["']?\s*[:=]\s*["']?\S{6,}/i.test(
-        text,
-      )
-    )
-      throw Error('Possible secret or binary file. Review your selection.');
-    const dst =
-      path === 'agents/mayor/prompt.template.md' || path.startsWith('memory/') || path.startsWith('project/')
-        ? path
-        : `project/${path}`;
-    if (Object.hasOwn(files, dst)) throw Error('Two imports map to the same file');
-    files[dst] = text;
-  }
+export function snapshot(selection: Selection): Source {
+  const files = stage(selection);
+  const { name, runtime } = selection;
   const payload = JSON.stringify(files);
-  if (Buffer.byteLength(payload) > 49152) throw Error('Choose less than 48 KiB of context');
-  return {
-    name: z.string().trim().min(1).max(60).parse(name),
-    files,
-    digest: createHash('sha256').update(payload).digest('hex'),
-  };
+  // Keep existing Gas City digests stable. A different runtime is a different snapshot.
+  const hash = createHash('sha256');
+  if (runtime === 'workspace') hash.update('workspace\0');
+  return { name: name.trim(), runtime, files, digest: hash.update(payload).digest('hex') };
+}
+export function capture(folder: string, name: string, selected: string[], mode?: Runtime): Source {
+  const base = realpathSync(folder);
+  const marker = join(base, 'city.toml');
+  const runtime = mode ?? (existsSync(marker) && lstatSync(marker).isFile() ? 'gascity' : 'workspace');
+  if (!selected.length || selected.length > maxFiles) throw Error(`Choose 1–${maxFiles} text files.`);
+  const entries = selected.map((path): [string, string] => {
+    if (!eligible(path)) throw Error('Unsafe import path');
+    const file = resolve(base, path);
+    if (realpathSync(file) !== file || !lstatSync(file).isFile() || lstatSync(file).size > maxFileBytes)
+      throw Error('Only regular non-symlink files up to 96 KiB');
+    return [path, readFileSync(file, 'utf8')];
+  });
+  return snapshot({ name, runtime, entries });
 }
 export class Store {
   file: string;
@@ -142,8 +130,20 @@ export class Store {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.file = join(dir, 'state.json');
     const prior = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : {};
-    this.sources = prior.sources ?? [capture(join(root, 'examples/harbor'), 'Port Ember', fixturePaths)];
+    const harbor = capture(join(root, 'examples/harbor'), 'Port Ember', fixturePaths);
+    harbor.example = 'port-ember';
+    const saved: Source[] = prior.sources ?? [];
+    this.sources = [harbor, ...saved.filter((s) => s.digest !== harbor.digest)];
+    for (const s of this.sources.slice(1)) {
+      if (s.digest === legacyHarbor || s.example) s.name = 'Port Ember (previous version)';
+    }
     this.experiments = prior.experiments ?? [];
+  }
+  add(source: Source) {
+    if (this.sources.some((s) => s.digest === source.digest)) return;
+    const sources = [...this.sources, source];
+    save(this.file, { sources, experiments: this.experiments });
+    this.sources = sources;
   }
   save() {
     save(this.file, { sources: this.sources, experiments: this.experiments });

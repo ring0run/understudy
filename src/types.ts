@@ -1,5 +1,8 @@
 export type Files = Record<string, string>;
+export type Runtime = 'gascity' | 'workspace';
 export interface Source {
+  runtime?: Runtime;
+  example?: 'port-ember';
   name: string;
   files: Files;
   digest: string;
@@ -23,6 +26,12 @@ export interface Turn {
   started: number;
   latency?: number;
   tokens?: number;
+  tokenUsage?: {
+    requests: number;
+    input?: number;
+    cachedInput?: number;
+    output?: number;
+  };
   cost?: number;
   edits: string[];
   before?: Record<string, string | null>;
@@ -58,6 +67,7 @@ export interface Experiment {
   org?: string;
   seed?: string;
   race?: string;
+  forkPendingUntil?: number;
   branches: Branch[];
   blind: boolean;
   event: string;

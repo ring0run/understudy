@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Ring0Error, type Ring0Client, type Sandbox, type RaceView } from '@ring0/sdk';
-import { Store, capture } from '../src/config';
+import { Store, capture, snapshot } from '../src/config';
 import { Lab } from '../src/lab';
 import { Fleet, verifyRace, verifyVM, report } from '../src/infra';
-import type { Settings, Experiment } from '../src/types';
+import type { Settings, Experiment, Turn } from '../src/types';
 import { answer } from '../src/models';
 import { server } from '../src/server';
 
@@ -46,7 +46,7 @@ it('stages only explicit reviewed files with a stable digest', () => {
   expect(a.files).toEqual({ 'project/work.md': 'tasks', 'project/notes.md': 'old\n' });
   write('work.md', 'api_key = "this-should-be-rejected"');
   symlinkSync(join(dir, 'notes.md'), join(dir, 'link.md'));
-  write('large.md', 'a'.repeat(16385));
+  write('large.md', 'a'.repeat(96 * 1024 + 1));
   for (const file of ['work.md', 'link.md', '../notes.md', 'city.toml', 'large.md', '.env', '/etc/hosts'])
     expect(() => capture(dir, 'test', [file])).toThrow();
 });
@@ -200,19 +200,22 @@ it('keeps cleanup errors visible and never exposes raw provider errors', async (
   expect(e.failure).not.toContain('private');
   expect(report(new Ring0Error('private', { status: 403 }))).not.toContain('private');
 });
-function api(message: object) {
-  return Response.json({ choices: [{ message }], usage: { cost: 0.001, total_tokens: 100 } });
+function api(message: object, usage: object | null = { cost: 0.001, total_tokens: 100 }) {
+  return Response.json({ choices: [{ message }], usage });
 }
-function commandCall(command: string, name = 'bash') {
-  return api({
-    tool_calls: [
-      {
-        id: '123',
-        type: 'function',
-        function: { name, arguments: JSON.stringify({ command }) },
-      },
-    ],
-  });
+function commandCall(command: string, name = 'bash', usage?: object) {
+  return api(
+    {
+      tool_calls: [
+        {
+          id: '123',
+          type: 'function',
+          function: { name, arguments: JSON.stringify({ command }) },
+        },
+      ],
+    },
+    usage,
+  );
 }
 it('runs unrestricted guest commands through multiple tool rounds and reports usage', async () => {
   const branch = experiment().branches[0];
@@ -495,4 +498,369 @@ it('reports an invalidated upstream login without forwarding the gateway respons
     /^The inference gateway needs a new upstream login for this model \(HTTP 503\)\.$/,
   );
   expect(mock).toHaveBeenCalledOnce();
+});
+
+it('sums tokens across model requests, counts cache reads once and keeps the breakdown blind', async () => {
+  const e = experiment();
+  const b = e.branches[0];
+  b.model = 'local/test';
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockResolvedValueOnce(
+        commandCall('pwd', 'bash', {
+          prompt_tokens: 1200,
+          prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 1000 },
+          completion_tokens: 15,
+          total_tokens: 1215,
+          cost: 0.01,
+        }),
+      )
+      .mockResolvedValueOnce(
+        commandCall('id -u', 'bash', {
+          prompt_tokens: 1300,
+          prompt_tokens_details: { cached_tokens: 1000 },
+          completion_tokens: 25,
+          completion_tokens_details: { reasoning_tokens: 20 },
+          cost: 0.02,
+        }),
+      )
+      .mockResolvedValueOnce(
+        api(
+          { content: 'Done' },
+          { input_tokens: 1400, input_tokens_details: { cached_tokens: 1200 }, output_tokens: 65 },
+        ),
+      ),
+  );
+  const current = new Lab(
+    cfg,
+    store,
+    () =>
+      ({
+        context: async () => b.files,
+        shell: async () => ({ pid: 1, exitCode: 0, output: 'ok' }),
+      }) as unknown as Fleet,
+  );
+  current.act(e.id, 'ask', 'A', 'check');
+  await current.wait(e.id);
+  const expected = {
+    tokens: 4005,
+    tokenUsage: { requests: 3, input: 3900, cachedInput: 2200, output: 105 },
+    cost: 0.03,
+    output: 'Done',
+  };
+  expect(b.turns[0]).toMatchObject(expected);
+  expect(new Store(dir).experiments[0].branches[0].turns[0]).toMatchObject(expected);
+  const hidden = current.catalog().experiments[0].branches[0].turns[0];
+  expect(hidden.tokens).toBeUndefined();
+  expect(hidden.tokenUsage).toBeUndefined();
+  current.act(e.id, 'blind');
+  expect(current.catalog().experiments[0].branches[0].turns[0]).toMatchObject(expected);
+});
+it.each([
+  {
+    usage: {
+      prompt_tokens: 141,
+      prompt_tokens_details: { cached_tokens: 0 },
+      completion_tokens: 18,
+      total_tokens: 159,
+    },
+    expected: { input: 141, cachedInput: 0, output: 18 },
+    total: 159,
+  },
+  {
+    usage: { prompt_tokens: 39, completion_tokens: 72, total_tokens: 111 },
+    expected: { input: 39, output: 72 },
+    total: 111,
+  },
+  {
+    usage: { prompt_tokens: 0, completion_tokens: 0, prompt_tokens_details: null },
+    expected: { input: 0, output: 0 },
+    total: 0,
+  },
+  {
+    usage: {
+      prompt_tokens: -1,
+      completion_tokens: 5,
+      total_tokens: 98,
+      prompt_tokens_details: { cached_tokens: 'n/a' },
+    },
+    expected: { output: 5 },
+    total: 98,
+  },
+  { usage: { total_tokens: 77 }, expected: {}, total: 77 },
+  { usage: null, expected: {}, total: undefined },
+])('distinguishes missing, zero and legacy token counts for $usage', async ({ usage, expected, total }) => {
+  const b = experiment().branches[0];
+  b.model = 'local/test';
+  vi.stubGlobal('fetch', async () => api({ content: 'ok' }, usage));
+  const t: Turn = { started: 1, input: 'test', edits: [] };
+  await answer(cfg, b, t, vi.fn());
+  expect(t.tokenUsage).toEqual({ requests: 1, ...expected });
+  expect(t.tokens).toBe(total);
+  expect(t.output).toBe('ok');
+});
+it('does not present a subtotal as the full reply when a tool follow-up lacks cache data', async () => {
+  const b = experiment().branches[0];
+  b.model = 'local/test';
+  const info = { prompt_tokens: 100, completion_tokens: 25 };
+  const withCache = { ...info, prompt_tokens_details: { cached_tokens: 75 } };
+  for (const [first, second] of [
+    [info, withCache],
+    [withCache, info],
+  ]) {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(commandCall('pwd', 'bash', first))
+        .mockResolvedValueOnce(api({ content: 'Done' }, second)),
+    );
+    const t: Turn = { started: 1, input: 'test', edits: [] };
+    await answer(cfg, b, t, async () => ({ pid: 1, output: 'ok', exitCode: 0 }));
+    expect(t.tokenUsage).toEqual({ requests: 2, input: 200, output: 50 });
+    expect(t.tokens).toBe(250);
+  }
+});
+
+it('imports a plain workspace without a city marker, keeping paths and separating runtimes', () => {
+  writeFileSync(join(dir, 'AGENTS.md'), 'Keep the desk open.');
+  const imported = capture(dir, 'Desk', ['AGENTS.md']);
+  expect(imported.runtime).toBe('workspace');
+  expect(imported.files).toEqual({ 'AGENTS.md': 'Keep the desk open.' });
+  writeFileSync(join(dir, 'city.toml'), '[workspace]');
+  expect(capture(dir, 'Desk', ['AGENTS.md'], 'workspace')).toEqual(imported);
+  expect(capture(dir, 'Desk', ['AGENTS.md']).runtime).toBe('gascity');
+  const entries: [string, string][] = [['memory/Shift log.md', 'Morning\r\n']];
+  const city = snapshot({ name: 'Desk', runtime: 'gascity', entries });
+  const workspace = snapshot({ name: 'Desk', runtime: 'workspace', entries });
+  expect(city.files).toEqual(workspace.files);
+  expect(city.digest).not.toBe(workspace.digest);
+  store.add(city);
+  store.add(city);
+  store.add(workspace);
+  expect(new Store(dir).sources.slice(1)).toEqual([city, workspace]);
+});
+
+it('provides the updated Port Ember to existing installations without changing archived files', async () => {
+  const digest = '17ec5b5262284453cc54f9b96678b9678f948ad93a324de63b88dd36a12140af';
+  const old = { name: 'Port Ember', digest, files: { 'project/incident.md': 'Prior edition' } };
+  store.sources = [old];
+  const id = practice();
+  lab.act(id, 'archive');
+  await lab.wait(id);
+  const next = new Store(dir);
+  const current = next.sources[0];
+  expect(current.digest).not.toBe(digest);
+  expect(current.example).toBe('port-ember');
+  expect(JSON.stringify(current.files)).not.toMatch(
+    /fiction|dummy|demo|sample|answer key|understudy|rehearsal/i,
+  );
+  const parties = current.files['project/passenger-groups.csv']
+    .trim()
+    .split('\n')
+    .slice(1)
+    .map((row) => row.split(','));
+  expect(parties.reduce((n, row) => n + Number(row[1]), 0)).toBe(61);
+  expect(parties.reduce((n, row) => n + Number(row[2]), 0)).toBe(3);
+  expect(next.experiments[0].source).toEqual(old);
+  const reopened = new Lab(cfg, next);
+  const resumed = await reopened.wait(reopened.resume(id, undefined, 'A', 'Follow up.'));
+  expect(resumed.branches[0].files).toEqual(old.files);
+  expect(new Store(dir).sources).toHaveLength(2);
+});
+
+it('validates browser imports independently and never reads paths supplied over HTTP', async () => {
+  const app = server(lab);
+  await new Promise<void>((resolve) => app.listen(0, '127.0.0.1', resolve));
+  const addr = app.address();
+  if (!addr || typeof addr === 'string') throw Error('missing address');
+  const origin = `http://127.0.0.1:${addr.port}`;
+  const post = (data: object, from = origin) =>
+    fetch(`${origin}/api/sources`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+      headers: { origin: from, 'x-understudy': '1', 'content-type': 'application/json' },
+    });
+  const ok = { name: 'Desk', runtime: 'workspace', entries: [['AGENTS.md', 'x'.repeat(50000)]] };
+  try {
+    expect((await post(ok, 'https://other.invalid')).status).toBe(403);
+    expect((await post({ ...ok, folder: dir })).status).toBe(400);
+    for (const entries of [
+      [['../a.md', 'x']],
+      [['/tmp/private.txt', 'x']],
+      [['city.toml', 'x']],
+      [['agents/mayor/agent.toml', 'x']],
+      [['.ssh/key.txt', 'x']],
+      [['AGENTS.md', 'password=do-not-store']],
+      [['notes.md', 'a\0b']],
+      [
+        ['a.md', 'x'],
+        ['a.md', 'y'],
+      ],
+      [
+        ['a.md', 'x'],
+        ['a.md/b.md', 'y'],
+      ],
+      [['a.md', 'a'.repeat(96 * 1024 + 1)]],
+      [
+        ['a.md', 'a'.repeat(80000)],
+        ['b.md', 'b'.repeat(80000)],
+      ],
+    ])
+      expect((await post({ ...ok, entries })).status).toBe(400);
+    expect(store.sources).toHaveLength(1);
+    const result = await post(ok);
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ digest: store.sources[1].digest });
+    expect((await post(ok)).status).toBe(200);
+    expect(new Store(dir).sources).toHaveLength(2);
+  } finally {
+    app.close();
+  }
+});
+
+it('fans out identical agent files to sixteen configured models, with separate histories through P', async () => {
+  const source = snapshot({
+    runtime: 'workspace',
+    name: 'Shift notes',
+    entries: [
+      ['AGENTS.md', 'You are the dispatcher.'],
+      ['MEMORY.md', 'Look for updates.'],
+      ['data.csv', 'z'.repeat(60000)],
+    ],
+  });
+  store.add(source);
+  const models = Array.from({ length: 16 }, (_, i) => (i % 2 ? 'local/test' : 'local/second'));
+  const fleet = {
+    create: vi.fn(),
+    context: vi.fn(async (_e, b) => b.files),
+    destroy: vi.fn(),
+  } as unknown as Fleet;
+  const current = new Lab(cfg, store, () => fleet);
+  const mock = vi.fn().mockImplementation(async () => api({ content: 'Checked' }));
+  vi.stubGlobal('fetch', mock);
+  for (const n of [1, 1.5, 17, NaN])
+    expect(() => current.create('test', source.digest, [], true, true, n)).toThrow(/16/);
+  expect(() => current.create('test', source.digest, [...models, 'local/test'], false)).toThrow(/16/);
+  expect(fleet.create).not.toHaveBeenCalled();
+  const e = await current.wait(current.create('test', source.digest, models, false));
+  expect(e.branches.map((b) => b.label).join('')).toBe('ABCDEFGHIJKLMNOP');
+  expect(e.branches[0].files).not.toBe(e.branches[15].files);
+  current.act(e.id, 'ask', 'all', 'What changed?');
+  await current.wait(e.id);
+  expect(mock).toHaveBeenCalledTimes(16);
+  const prompts = mock.mock.calls.map((call) => JSON.parse(call[1].body).messages[0].content);
+  expect(new Set(prompts).size).toBe(1);
+  expect(prompts[0]).toContain('You are the dispatcher.');
+  expect(prompts[0]).toContain('Look for updates.');
+  expect(prompts[0]).toContain('data.csv');
+  expect(prompts[0]).not.toContain('zzzz');
+  expect(mock.mock.calls[0][1].body).not.toMatch(/mayor|gas city|Port Ember|dummy|fictional|rehearsal/i);
+  expect(() => current.act(e.id, 'ask', 'Q', 'Oops')).toThrow(/Unknown/);
+  current.act(e.id, 'favorite', 'P');
+  current.act(e.id, 'archive');
+  await current.wait(e.id);
+  const next = await current.wait(current.resume(e.id, cfg.orgId, 'P', 'One more thing'));
+  expect(next.branches.map((b) => b.turns.length)).toEqual([...Array(15).fill(1), 2]);
+  expect(next.branches[15].favorite).toBe(true);
+  expect(mock).toHaveBeenCalledTimes(17);
+});
+
+it('recovers the original 16-branch race after a gateway timeout without issuing a second create', async () => {
+  const e = lab.find(lab.create('Fan out', store.sources[0].digest, [], false, true, 16));
+  e.mode = 'ring0';
+  e.org = cfg.orgId;
+  const seed = {
+    name: `understudy-${e.id}`,
+    id: 'seed',
+    hard_ttl_secs: e.ttl,
+    ttl_action: 'destroy',
+    network_policy: {
+      inbound: 'ring0-only',
+      outbound: 'allow',
+      allow_domains: ['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'],
+    },
+  };
+  const completed = view({
+    ...e,
+    race: 'original',
+    seed: 'seed',
+    branches: e.branches.map((b) => ({ ...b, vm: `vm${b.label}` })),
+  });
+  for (const vm of completed.branches) {
+    vm.network_policy = { inbound: 'ring0-only', outbound: 'open' };
+  }
+  completed.branches.reverse();
+  const startRace = vi.fn().mockRejectedValue(new Ring0Error('Timeout', { status: 524 }));
+  const unrelated = { ...completed, race: { ...completed.race, source_sandbox_id: 'other' } };
+  const listRaces = vi.fn().mockResolvedValueOnce([unrelated]).mockResolvedValue([unrelated, completed]);
+  const destroySandbox = vi.fn();
+  const client = {
+    listOrgs: async () => orgs,
+    createSandbox: async () => seed,
+    startRace,
+    listRaces,
+    writeFile: vi.fn(),
+    destroySandbox,
+    exec: vi.fn(async (id: string, request: { stdin: string }) => {
+      if (id === 'seed') return { exit_code: 0, stdout: '1.5.2' };
+      return {
+        exit_code: 0,
+        stdout: JSON.stringify(
+          JSON.parse(request.stdin).op === 'status'
+            ? { ok: true, role: 'mayor', uid: 0, shell: '/bin/bash' }
+            : { files: e.source.files, omitted: [], partial: false },
+        ),
+      };
+    }),
+  };
+  const fleet = new Fleet(cfg, client as unknown as Ring0Client);
+  vi.useFakeTimers();
+  try {
+    const task = fleet.create(e, vi.fn());
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(destroySandbox).not.toHaveBeenCalled();
+    expect(e.forkPendingUntil).toBeGreaterThan(Date.now());
+    await vi.advanceTimersByTimeAsync(5000);
+    await task;
+    expect(startRace).toHaveBeenCalledTimes(1);
+    expect(startRace).toHaveBeenCalledWith(
+      'seed',
+      expect.objectContaining({
+        count: 16,
+        labels: e.branches.map((b) => `${seed.name}-${b.label.toLowerCase()}`),
+      }),
+    );
+    expect(listRaces).toHaveBeenCalledTimes(2);
+    expect(e.race).toBe('original');
+    expect(e.forkPendingUntil).toBeUndefined();
+    expect(e.branches.every((b) => b.vm === `vm${b.label}` && b.root && b.phase === 'running')).toBe(true);
+    expect(destroySandbox).toHaveBeenCalledExactlyOnceWith('seed');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('does not mark a pending race as cleaned up while Ring0 is still forking', async () => {
+  const e = experiment();
+  e.race = undefined;
+  e.forkPendingUntil = Date.now() + 5000;
+  for (const b of e.branches) b.vm = undefined;
+  const destroySandbox = vi.fn();
+  const cancelRace = vi.fn();
+  const listSandboxes = vi.fn(async () => [{ name: `understudy-${e.id}-a` }]);
+  const fleet = new Fleet(cfg, {
+    listOrgs: async () => orgs,
+    listRaces: async () => [],
+    listSandboxes,
+    destroySandbox,
+    cancelRace,
+  } as unknown as Ring0Client);
+  await expect(fleet.destroy(e)).rejects.toThrow(/still be creating/);
+  e.forkPendingUntil = Date.now() - 100;
+  await expect(fleet.destroy(e)).rejects.toThrow(/Unconfirmed branches/);
+  expect(cancelRace).not.toHaveBeenCalled();
+  expect(destroySandbox).not.toHaveBeenCalled();
 });

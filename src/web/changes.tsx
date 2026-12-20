@@ -1,3 +1,4 @@
+import { actor } from '../context';
 import { useMemo, useState } from 'react';
 import {
   ArrowRight,
@@ -219,7 +220,7 @@ function SystemChanges({ b, e }: { b: Branch; e: Experiment }) {
       <p>
         Snapshots cover installed Debian packages, systemd configuration, cron definitions, local binaries and
         project metadata. Background services can also make changes. See Activity for commands run by this
-        mayor.
+        agent.
       </p>
       {!audit ? (
         <p className="notice">
@@ -275,8 +276,8 @@ export function ChangeViewer({ e, initial }: { e: Experiment; initial: string })
     () => (single ? roundFiles(e.source.files, b, stamp) : undefined),
     [b, e.source.files, stamp, single],
   );
-  const oldName = other ? `Mayor ${other.label}` : single ? 'Before prompt' : 'Original city';
-  const newName = single ? 'After prompt' : `Mayor ${b.label}`;
+  const oldName = other ? `${actor(e.source)} ${other.label}` : single ? 'Before prompt' : 'Original context';
+  const newName = single ? 'After prompt' : `${actor(e.source)} ${b.label}`;
   const files = useMemo(
     () => changes(round?.before ?? other?.files ?? e.source.files, round?.after ?? b.files),
     [round, other, b, e.source.files],
@@ -292,6 +293,7 @@ export function ChangeViewer({ e, initial }: { e: Experiment; initial: string })
           <button
             type="button"
             key={branch.label}
+            title={e.blind ? undefined : modelName(branch.model)}
             aria-pressed={b === branch}
             onClick={() => {
               setLabel(branch.label);
@@ -299,7 +301,7 @@ export function ChangeViewer({ e, initial }: { e: Experiment; initial: string })
             }}
           >
             <Mayor id={branch.label} /> {branch.label}
-            {e.blind ? '' : ` · ${modelName(branch.model)}`}
+            {e.blind || e.branches.length > 4 ? '' : ` · ${modelName(branch.model)}`}
           </button>
         ))}
       </div>
@@ -325,12 +327,12 @@ export function ChangeViewer({ e, initial }: { e: Experiment; initial: string })
                   aria-label="Compare revisions"
                   onChange={(ev) => setAgainst(ev.target.value)}
                 >
-                  <option value="original">Original city → {b.label}</option>
+                  <option value="original">Original context → {b.label}</option>
                   {e.branches
                     .filter((branch) => branch !== b)
                     .map((branch) => (
                       <option key={branch.label} value={branch.label}>
-                        Mayor {branch.label} → {b.label}
+                        {actor(e.source)} {branch.label} → {b.label}
                       </option>
                     ))}
                   {b.turns.length > 0 && (
@@ -360,7 +362,8 @@ export function ChangeViewer({ e, initial }: { e: Experiment; initial: string })
           <SystemChanges key={b.label} b={b} e={e} />
         ) : single && !round ? (
           <p className="notice">
-            This older run has no intermediate copy for that prompt. Compare with the original city instead.
+            This older run has no intermediate copy for that prompt. Compare with the original context
+            instead.
           </p>
         ) : (
           <div className="diffLayout">

@@ -20,3 +20,4 @@ jobs:
       - run: npm run test:browser
       - run: docker build -f tests/guest.Dockerfile -t understudy-guest .
       - run: docker run --rm --network none understudy-guest
+      - run: docker run --rm --network none understudy-guest bash tests/guest.sh workspace

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { capture, root, home, settings, Store } from './config';
 import { Problem, report, requireThat } from './infra';
 import { Lab } from './lab';
+import { labels, maxBranches, runtimeNames } from './context';
 import { server } from './server';
 
 function writer() {
@@ -37,9 +38,7 @@ function writer() {
   return lab;
 }
 
-const program = new Command()
-  .name('understudy')
-  .description('Compare Gas City mayors on isolated Ring0 workspaces.');
+const program = new Command().name('understudy').description('Compare agents on isolated Ring0 workspaces.');
 program
   .command('serve', { isDefault: true })
   .option('-p, --port <port>', 'Local HTTP port', '4242')
@@ -67,17 +66,22 @@ program
   .command('import <folder>')
   .requiredOption('-f, --files <paths...>', 'Relative text files to stage')
   .requiredOption('-n, --name <name>')
+  .addOption(
+    new Option('--runtime <type>', 'Default is gascity with city.toml, workspace otherwise').choices(
+      Object.keys(runtimeNames),
+    ),
+  )
   .option('--save', 'Store this reviewed selection locally')
   .action((folder, opts) => {
     let source: ReturnType<typeof capture>;
     try {
-      source = capture(folder, opts.name, opts.files);
+      source = capture(folder, opts.name, opts.files, opts.runtime);
     } catch (err) {
       throw new Problem(
-        `Import failed. ${err instanceof Error && !('code' in err) ? err.message : 'Check city.toml and selected paths.'}`,
+        `Import failed. ${err instanceof Error && !('code' in err) ? err.message : 'Check the folder and selected paths.'}`,
       );
     }
-    console.log(source.name, source.digest);
+    console.log(source.name, source.runtime, source.digest);
     for (const [path, text] of Object.entries(source.files))
       console.log(path, Buffer.byteLength(text), 'bytes');
     if (!opts.save) {
@@ -85,8 +89,7 @@ program
       return;
     }
     const { store } = writer();
-    if (!store.sources.some((s) => s.digest === source.digest)) store.sources.push(source);
-    store.save();
+    store.add(source);
   });
 program.command('list').action(() => {
   const { sources, experiments } = new Store();
@@ -107,8 +110,9 @@ async function result(lab: Lab, id: string) {
 program
   .command('create <name>')
   .option('--source <digest>', 'Source digest, defaults to Port Ember')
-  .option('--models <models...>', 'Two to four provider/model IDs')
+  .option('--models <models...>', `Two to ${maxBranches} provider/model IDs`)
   .option('--blind')
+  .option('--count <number>', `Scripted agents for --practice (2–${maxBranches})`, Number)
   .option('--practice', 'Use local scripted responses')
   .option('--org <id>', 'Confirm test organization for paid VMs')
   .action(async (name, opts) => {
@@ -125,6 +129,7 @@ program
         opts.models ?? [],
         !!opts.blind,
         opts.practice,
+        opts.count,
       ),
     );
   });
@@ -132,7 +137,7 @@ program
   .command('continue <id> <prompt>')
   .description('Restore an archive into new workspaces and send one follow-up')
   .option('--org <id>', 'Confirm the original test organization for paid VMs')
-  .option('--target <label>', 'One mayor A–D or all', 'all')
+  .option('--target <label>', `One agent A–${labels.at(-1)} or all`, 'all')
   .action(async (id, prompt, opts) => {
     const lab = writer();
     await result(lab, lab.resume(id, opts.org, opts.target, prompt));
@@ -140,7 +145,7 @@ program
 for (const action of ['ask', 'sleep', 'wake', 'refresh', 'reset', 'archive', 'blind']) {
   program
     .command(`${action} <id>${action === 'ask' ? ' <prompt>' : ''}`)
-    .option('--target <label>', 'One mayor A–D or all', 'all')
+    .option('--target <label>', `One agent A–${labels.at(-1)} or all`, 'all')
     .option('--yes', 'Confirm reset or archive')
     .action(async (id, inputOrOpts, more) => {
       const opts = action === 'ask' ? more : inputOrOpts;

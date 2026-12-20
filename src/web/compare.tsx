@@ -1,3 +1,4 @@
+import { labels, actor } from '../context';
 import { changedPaths } from '../files';
 import { useState } from 'react';
 import { Dialog } from './create';
@@ -12,10 +13,11 @@ import {
   Star,
   Clock3,
   Coins,
-  Layers,
+  Info,
   ArrowUpRight,
   Minimize2,
   RotateCcw,
+  Terminal,
   Moon,
   Play,
   LoaderCircle,
@@ -25,10 +27,11 @@ import type { Branch, Experiment, Turn } from '../types';
 export type Action = (action: string, target?: string, input?: string) => Promise<boolean>;
 const colors = ['#fc8661', '#b19cf2', '#84cfba', '#f7cf61'];
 export function Mayor({ id }: { id: string }) {
-  const index = 'ABCD'.indexOf(id);
+  const position = labels.indexOf(id);
+  const index = position % colors.length;
   return (
     <svg className="face" viewBox="0 0 48 48" aria-hidden="true">
-      <g fill={colors[index]}>
+      <g fill={colors[(index + Math.floor(position / colors.length)) % colors.length]}>
         {index === 0 &&
           Array.from({ length: 12 }, (_, i) => (
             <rect
@@ -59,34 +62,103 @@ export function modelName(model: string) {
   return name
     .replace(/^claude-fable-(\d+)-(\d+)$/, 'Claude Fable $1.$2')
     .replace(/^gemini-(\d+)-neon-xhigh$/, 'Gemini $1 Neon')
+    .replace(/^kimi-k([\d.]+)-pro$/, 'Kimi K$1 Pro')
+    .replace(/^deepseek-v([\d.]+)-flash-(\d{4})$/, 'DeepSeek V$1 Flash $2')
     .replace(/-astra$/, ' Astra')
     .replace(/^gpt-/, 'GPT-')
     .replace('gemini-', 'Gemini ')
     .replace('-flash-lite', ' Flash Lite')
     .replace('-mini', ' mini');
 }
-function Metrics({ turn, hidden, rehearsal }: { turn?: Turn; hidden: boolean; rehearsal: boolean }) {
-  if (rehearsal) return <small>Scripted answer</small>;
-  if (!turn || hidden || !turn.latency)
-    return <small>{hidden ? 'Metrics hidden' : turn?.error ? 'Turn failed' : 'Awaiting response'}</small>;
+function TokenCounts({ usage }: { usage: NonNullable<Turn['tokenUsage']> }) {
+  const values = [
+    ['Input', usage.input],
+    ['Cached input', usage.cachedInput],
+    ['Output', usage.output],
+  ] as const;
   return (
-    <div className="metrics">
-      <span title="End-to-end elapsed time">
-        <Clock3 />
-        {(turn.latency / 1000).toFixed(2)}s
-      </span>
-      {turn.tokens != null && (
-        <span>
-          <Layers />
-          {turn.tokens.toLocaleString('en-US')} tokens
-        </span>
+    <dl className="tokenCounts" aria-label="Tokens for this reply">
+      {values.map(([label, count]) => (
+        <div key={label}>
+          <dt>{label}</dt>
+          <dd>{count == null ? <span>Unavailable</span> : count.toLocaleString('en-US')}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function TokenDetails({ turn, close }: { turn: Turn; close: () => void }) {
+  const usage = turn.tokenUsage;
+  return (
+    <Dialog title="Tokens for this reply" close={close}>
+      {usage && <TokenCounts usage={usage} />}
+      <p>
+        {usage
+          ? `This reply used ${usage.requests.toLocaleString('en-US')} model ${usage.requests === 1 ? 'request' : 'requests'}.`
+          : 'Only the total was saved for this reply.'}{' '}
+        The total covers input and output across model requests, including follow-ups after tool calls.
+      </p>
+      <p>
+        <strong>Input</strong> includes the prompt, instructions, conversation history, files and tool results
+        sent to the model. Each request counts the context it receives.
+      </p>
+      <p>
+        <strong>Cached input</strong> is the portion the provider read from its cache. The input count already
+        includes it.
+      </p>
+      <p>
+        <strong>Output</strong> includes generated text and tool calls. It can also include reasoning tokens.
+      </p>
+      {usage && (usage.input == null || usage.cachedInput == null || usage.output == null) && (
+        <p>
+          Unavailable means the provider omitted a count on at least one request. A reported zero appears as
+          0.
+        </p>
       )}
-      {turn.cost != null && (
-        <span title="Reported inference cost">
-          <Coins />${turn.cost.toFixed(6)}
+    </Dialog>
+  );
+}
+
+function Metrics({ turn, hidden, rehearsal }: { turn?: Turn; hidden: boolean; rehearsal: boolean }) {
+  const [showDetails, setShowDetails] = useState(false);
+  if (rehearsal) return <small>Scripted answer</small>;
+  if (!turn || hidden || turn.latency == null)
+    return <small>{hidden ? 'Metrics hidden' : turn?.error ? 'Turn failed' : 'Awaiting response'}</small>;
+  const usage = turn.tokenUsage;
+  const hasDetails = usage && (usage.input != null || usage.cachedInput != null || usage.output != null);
+  return (
+    <>
+      {hasDetails && <TokenCounts usage={usage} />}
+      <div className="metrics">
+        <span title="End-to-end elapsed time">
+          <Clock3 />
+          {(turn.latency / 1000).toFixed(2)}s
         </span>
-      )}
-    </div>
+        {(turn.tokens != null || usage) && (
+          <button
+            type="button"
+            className="tokenInfo"
+            aria-haspopup="dialog"
+            title="How tokens are counted"
+            onClick={() => setShowDetails(true)}
+          >
+            {turn.tokens == null
+              ? hasDetails
+                ? 'Token details'
+                : 'Tokens unavailable'
+              : `${turn.tokens.toLocaleString('en-US')} total tokens`}
+            <Info />
+          </button>
+        )}
+        {turn.cost != null && (
+          <span title="Reported inference cost">
+            <Coins />${turn.cost.toFixed(6)}
+          </span>
+        )}
+      </div>
+      {showDetails && <TokenDetails turn={turn} close={() => setShowDetails(false)} />}
+    </>
   );
 }
 function Output({ turn, busy }: { turn: Turn; busy: boolean }) {
@@ -100,6 +172,80 @@ function Output({ turn, busy }: { turn: Turn; busy: boolean }) {
     <small>{busy ? 'Thinking…' : 'Interrupted'}</small>
   );
 }
+function CommandList({ turn, expanded = false }: { turn: Turn; expanded?: boolean }) {
+  return turn.commands?.map((entry, index) => {
+    const status =
+      entry.exitCode === null
+        ? 'Running at last check'
+        : entry.exitCode === undefined
+          ? 'Requested'
+          : `Exit ${entry.exitCode}`;
+    return (
+      <details className="shellCall" key={String(index) + entry.command} open={expanded}>
+        <summary>
+          {index + 1} · Root shell
+          <span className={entry.exitCode ? 'exitFailure' : undefined}>{status}</span>
+        </summary>
+        <pre>{entry.command}</pre>
+        {entry.pid != null && <small>PID {entry.pid}</small>}
+        {entry.log && (
+          <small>
+            Guest log <code>{entry.log}</code>
+          </small>
+        )}
+      </details>
+    );
+  });
+}
+
+function ToolCalls({ turn, agent, model }: { turn: Turn; agent: string; model?: string }) {
+  const [open, setOpen] = useState(false);
+  const count = turn.commands?.length ?? 0;
+  if (!count) return null;
+  const description = `${count} tool call${count === 1 ? '' : 's'}`;
+  return (
+    <>
+      <button
+        type="button"
+        className="toolCount"
+        aria-haspopup="dialog"
+        aria-label={`${description} for ${agent}`}
+        title={description}
+        onClick={() => setOpen(true)}
+      >
+        <Terminal /> {description}
+      </button>
+      {open && (
+        <Dialog title={`Tool calls · ${agent}`} close={() => setOpen(false)}>
+          <div className="callReview">
+            <small>
+              {model && `${model} · `}
+              {description} · {new Date(turn.started).toLocaleTimeString()}
+            </small>
+            <p className="callPrompt">{turn.input}</p>
+            <CommandList turn={turn} expanded />
+            {turn.error && <p className="error">{turn.error}</p>}
+            {!!turn.edits.length && (
+              <div className="callFiles">
+                <h4>Files changed in this reply</h4>
+                {turn.edits.map((path) => (
+                  <small key={path}>
+                    <FilePenLine />
+                    <code>{path}</code>
+                  </small>
+                ))}
+              </div>
+            )}
+            <p className="callNote">
+              Understudy saves commands and exit status. Shell output stays out of the transcript.
+            </p>
+          </div>
+        </Dialog>
+      )}
+    </>
+  );
+}
+
 export function Timeline({ b, e }: { b: Branch; e: Experiment }) {
   return (
     <div className="timeline">
@@ -115,20 +261,7 @@ export function Timeline({ b, e }: { b: Branch; e: Experiment }) {
           <p>{turn.input}</p>
           <Metrics turn={turn} hidden={e.blind} rehearsal={e.mode === 'practice'} />
           {turn.error && <p className="error">{turn.error}</p>}
-          {turn.commands?.map((entry, j) => (
-            <details key={String(j) + entry.command}>
-              <summary>
-                Root shell ·{' '}
-                {entry.exitCode === null
-                  ? 'Running at last check'
-                  : entry.exitCode === undefined
-                    ? 'Requested'
-                    : `Exit ${entry.exitCode}`}
-              </summary>
-              <pre>{entry.command}</pre>
-              {entry.log && <code>{entry.log}</code>}
-            </details>
-          ))}
+          <CommandList turn={turn} />
           {turn.edits.map((file, j) => (
             <small key={file + String(j)}>
               <FilePenLine />
@@ -164,18 +297,24 @@ export function Card({
   const [open, setOpen] = useState(false);
   const sleep = b.phase === 'sleeping';
   const updated = changedPaths(e.source.files, b.files).length;
-  const status = e.blind ? `Mayor ${b.label}` : modelName(b.model);
+  const agent = `${actor(e.source)} ${b.label}`;
+  const status = e.blind ? agent : modelName(b.model);
   return (
-    <section className={`card branch-${b.label}`} aria-label={`Mayor ${b.label}`}>
+    <section className={`card branch-${b.label}`} aria-label={agent}>
       <header className="cardhead">
         <Mayor id={b.label} />
         <div className="identity">
           <h3 title={b.model}>{status}</h3>
-          <small>
-            <b>{e.blind ? 'Hidden' : `Mayor ${b.label}`}</b>
-            {!e.blind && b.reasoningEffort && ` · ${b.reasoningEffort}`} ·{' '}
-            {b.phase === 'running' ? (e.mode === 'ring0' ? 'VM ready' : 'Ready') : b.phase}
-          </small>
+          <div className="identityMeta">
+            <small>
+              <b>{e.blind ? 'Hidden' : agent}</b>
+              {!e.blind && b.reasoningEffort && ` · ${b.reasoningEffort}`} ·{' '}
+              {b.phase === 'running' ? (e.mode === 'ring0' ? 'VM ready' : 'Ready') : b.phase}
+            </small>
+            {view === 'Compare' && turn && (
+              <ToolCalls key={turn.started} turn={turn} agent={agent} model={e.blind ? undefined : status} />
+            )}
+          </div>
         </div>
         <button
           type="button"
@@ -226,7 +365,7 @@ export function Card({
                   }}
                 >
                   <RotateCcw />
-                  Reset mayor
+                  Reset {actor(e.source).toLowerCase()}
                 </button>
               </div>
             )}
@@ -296,7 +435,7 @@ export function Composer({
   e: Experiment;
   busy: boolean;
   act: Action;
-  after: () => void;
+  after: (target: string) => void;
   limit: number;
   ttl: number;
   org?: string;
@@ -308,7 +447,9 @@ export function Composer({
   const archived = !!e.closed;
   const live = e.mode === 'ring0';
   const all = target === 'all';
-  const label = all ? 'all mayors' : `Mayor ${target}`;
+  const role = actor(e.source);
+  const noun = role.toLowerCase();
+  const label = all ? `all ${noun}s` : `${role} ${target}`;
   const blocked = busy || !input.trim();
   const send = async () => {
     if (blocked) return;
@@ -319,7 +460,7 @@ export function Composer({
     setReview(false);
     if (await act(archived ? 'continue' : 'ask', target, input.trim())) {
       setInput('');
-      after();
+      after(target);
     }
   };
   return (
@@ -328,7 +469,7 @@ export function Composer({
         <small className="resumeHint">
           <Archive />{' '}
           {live
-            ? 'Archived · Continue restores each mayor’s conversation and files on new VMs.'
+            ? `Archived · Continue restores each ${noun}’s conversation and files on new VMs.`
             : 'Archived · Continue in a new scripted rehearsal.'}
         </small>
       )}
@@ -343,10 +484,10 @@ export function Composer({
       ) : (
         <div className="composer">
           <select aria-label="Send to" value={target} onChange={(ev) => setTarget(ev.target.value)}>
-            <option value="all">All mayors</option>
+            <option value="all">All {noun}s</option>
             {e.branches.map((b) => (
               <option key={b.label} value={b.label}>
-                Mayor {b.label}
+                {role} {b.label}
               </option>
             ))}
           </select>
@@ -386,18 +527,18 @@ export function Composer({
       {review && (
         <Dialog title="Continue this conversation?" close={() => setReview(false)}>
           <p>
-            Start {e.branches.length} new Ring0 VMs in <code>{org}</code> and restore each mayor’s own files,
+            Start {e.branches.length} new Ring0 VMs in <code>{org}</code> and restore each {noun}’s own files,
             model and recent conversation. The archive stays intact.
           </p>
           <h4>Send to {label}</h4>
           <pre>{input}</pre>
           <p>
-            Each mayor can run commands as root with internet access. Providers receive context, recent
+            Each {noun} can run commands as root with internet access. Providers receive context, recent
             conversation and command output. Only the saved workspace preview is restored, not the VM disk.
           </p>
           <p>
-            {ttl / 60} min lifetime · ${limit.toFixed(2)} branch compute limit ·{' '}
-            {maxTurns ? `${maxTurns} new prompts per mayor. ` : ''}Seed and inference charges are separate.
+            {ttl / 60} min lifetime · ${limit.toFixed(2)} shared compute budget ·{' '}
+            {maxTurns ? `${maxTurns} new prompts per ${noun}. ` : ''}Seed and inference charges are separate.
           </p>
           <div className="actions">
             <button type="button" onClick={() => setReview(false)}>

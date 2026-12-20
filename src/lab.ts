@@ -1,3 +1,4 @@
+import { isHarbor, labels, maxBranches } from './context';
 import { changedPaths } from './files';
 import { randomBytes, randomInt } from 'node:crypto';
 import type { Experiment, Settings, Branch, Catalog, Turn } from './types';
@@ -28,7 +29,13 @@ export class Lab {
                 ...b,
                 model: 'Hidden',
                 reasoningEffort: undefined,
-                turns: b.turns.map((t) => ({ ...t, cost: undefined, tokens: undefined, latency: undefined })),
+                turns: b.turns.map((t) => ({
+                  ...t,
+                  cost: undefined,
+                  tokens: undefined,
+                  tokenUsage: undefined,
+                  latency: undefined,
+                })),
               })),
             }
           : e,
@@ -74,14 +81,20 @@ export class Lab {
     for (const id of this.active.keys()) this.stop(id);
     await Promise.all(this.jobs.values());
   }
-  create(name: string, digest: string, models: string[], blind: boolean, practice = false) {
+  create(name: string, digest: string, models: string[], blind: boolean, practice = false, count?: number) {
     const source = this.store.sources.find((s) => s.digest === digest);
     requireThat(source, 'Unknown source.');
-    if (practice) models = [...preview];
-    else {
-      requireThat(this.cfg.orgId, 'Configure a dedicated Ring0 test organization.');
-      requireThat(models.length >= 2 && models.length <= 4, 'Choose two to four models.');
-    }
+    requireThat(practice || count === undefined, 'The number of live agents is set by the model list.');
+    const size = practice ? (count ?? 2) : models.length;
+    requireThat(
+      Number.isInteger(size) && size >= 2 && size <= maxBranches,
+      `Choose two to ${maxBranches} agents.`,
+    );
+    if (practice) {
+      models = Array.from({ length: size }, (_, i) =>
+        isHarbor(source) && i < preview.length ? preview[i] : `sample/Script ${i + 1}`,
+      );
+    } else requireThat(this.cfg.orgId, 'Configure a dedicated Ring0 test organization.');
     models = [...models];
     if (blind)
       for (let i = models.length - 1; i > 0; i--) {
@@ -100,7 +113,7 @@ export class Lab {
       blind,
       event: practice ? 'Local rehearsal' : 'Creating a clean seed',
       branches: models.map((model, i) => ({
-        label: 'ABCD'[i],
+        label: labels[i],
         model,
         reasoningEffort: practice ? undefined : provider(this.cfg, model).reasoningEffort,
         phase: practice ? 'running' : 'starting',
@@ -123,11 +136,13 @@ export class Lab {
       'Confirm the original test organization.',
     );
     requireThat(input.trim() && input.length <= 4000, 'Enter a follow-up of up to 4,000 characters.');
-    requireThat(target === 'all' || previous.branches.some((b) => b.label === target), 'Unknown mayor.');
+    requireThat(target === 'all' || previous.branches.some((b) => b.label === target), 'Unknown agent.');
     const source = this.store.sources.find((v) => v.digest === previous.source.digest);
     requireThat(
-      source && JSON.stringify(source.files) === JSON.stringify(previous.source.files),
-      'Original city context is missing or changed.',
+      source &&
+        (source.runtime ?? 'gascity') === (previous.source.runtime ?? 'gascity') &&
+        JSON.stringify(source.files) === JSON.stringify(previous.source.files),
+      'Original context is missing or changed.',
     );
     const branches = previous.branches.map((b): Branch => {
       const p = live ? provider(this.cfg, b.model) : undefined;
@@ -211,14 +226,14 @@ export class Lab {
     if (action === 'stop') return this.stop(id);
     requireThat(!this.jobs.has(id), 'This experiment is busy.');
     const branches = e.branches.filter((b) => target === 'all' || b.label === target);
-    requireThat(branches.length, 'Unknown mayor.');
+    requireThat(branches.length, 'Unknown agent.');
     if (action === 'blind') {
       e.blind = !e.blind;
       this.store.save();
       return;
     }
     if (action === 'favorite') {
-      requireThat(branches.length === 1, 'Choose one mayor.');
+      requireThat(branches.length === 1, 'Choose one agent.');
       branches[0].favorite = !branches[0].favorite;
       this.store.save();
       return;
@@ -289,11 +304,13 @@ export class Lab {
           },
           controller.signal,
           Object.keys(e.source.files),
+          e.source.runtime,
         );
       } else {
         b.phase = 'running';
-        t.output =
-          b.model === preview[0]
+        t.output = !isHarbor(e.source)
+          ? `**Sample response**\n\nThis copy starts with ${Object.keys(e.source.files).length} files in /workspace. Run on Ring0 to get a model’s response to your prompt.`
+          : b.model === preview[0]
             ? '**Sample response**\n\nCapacity comes first. I would keep the school group together and protect emergency seating.\n\nThis rehearsal uses a fixed example. Create a Ring0 experiment for live answers.'
             : '**Sample response**\n\nStart with the accessible sailings, then offer alternatives to flexible travelers.\n\nThis rehearsal uses a fixed example. Create a Ring0 experiment for live answers.';
       }

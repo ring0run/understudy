@@ -3,6 +3,21 @@ set -euo pipefail
 mkdir -p /workspace /opt/understudy
 cp /repo/runtime/{boot.sh,worker.py,inventory.py} /opt/understudy/
 cd /opt/understudy
+if [[ ${1:-} == workspace ]]; then
+  rm boot.sh
+  printf '%s' '{"AGENTS.md":"original","notes/July log.md":"notes"}' >source.json
+  python3 -I worker.py init workspace
+  test ! -e /workspace/pack.toml
+  python3 -I worker.py serve &
+  trap 'kill "$!" || true' EXIT
+  echo '{"op":"status"}' | python3 -I worker.py call | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["uid"]==0 and s["role"]=="agent" and s["inventory"]'
+  echo '{"op":"context"}' | python3 -I worker.py call | python3 -c 'import json,sys; assert json.load(sys.stdin)["files"] == json.load(open("source.json"))'
+  echo '{"op":"bash","command":"test $(id -u) = 0 && echo updated > AGENTS.md"}' | python3 -I worker.py call | grep -q '"exitCode": 0'
+  test "$(cat /workspace/AGENTS.md)" = updated
+  echo '{"op":"reset"}' | python3 -I worker.py call | grep -q true
+  test "$(cat /workspace/AGENTS.md)" = original
+  exit 0
+fi
 printf '%s' '{"project/a.txt":"original","memory/MEMORY.md":"old"}' >source.json
 python3 -I worker.py init
 test -f /workspace/pack.toml
